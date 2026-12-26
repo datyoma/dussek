@@ -6,12 +6,27 @@
 //! Dispatch: AVX2+FMA when the CPU has it (x86-64), otherwise the portable build
 //! (with fused multiply-adds on aarch64, where they are part of the base ISA).
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
+
 pub const LANES: usize = 16;
 pub type Lane = [f32; LANES];
 
 #[inline(always)]
 fn cmul<const FMA: bool>(ar: f32, ai: f32, br: f32, bi: f32) -> (f32, f32) {
     if FMA { (ar.mul_add(br, -(ai * bi)), ar.mul_add(bi, ai * br)) } else { (ar * br - ai * bi, ar * bi + ai * br) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_cmul(r: float32x4_t, i: float32x4_t, pr: float32x4_t, pi: float32x4_t) -> (float32x4_t, float32x4_t) {
+    unsafe {
+        let tmp = vmulq_f32(i, pi);
+        let re = vfmaq_f32(vnegq_f32(tmp), r, pr);
+        let tmp2 = vmulq_f32(i, pr);
+        let im = vfmaq_f32(tmp2, r, pi);
+        (re, im)
+    }
 }
 
 /// One sample of a chunk's free decay: a += Re s, then s ← p·s.
@@ -27,6 +42,7 @@ fn decay_step<const FMA: bool>(r: &mut Lane, i: &mut Lane, pr: &Lane, pi: &Lane,
 /// sample waits for its last, which left the CPU half idle; the sums keep the chunks' order, so the
 /// result is the same to the bit.
 #[inline(always)]
+#[allow(dead_code)]
 fn decay_body<const FMA: bool>(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], acc: &mut [Lane]) {
     let n = sr.len().min(si.len()).min(pr.len()).min(pi.len());
     let mut c = 0;
@@ -52,6 +68,7 @@ fn decay_body<const FMA: bool>(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi
 /// One sample of a driven chunk: s ← b·x + p·s, then a += Re s.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn driven_step<const FMA: bool>(r: &mut Lane, i: &mut Lane, pr: &Lane, pi: &Lane, br: &Lane, bi: &Lane, x: f32, a: &mut Lane) {
     for l in 0..LANES {
         let (pr_, pi_) = cmul::<FMA>(r[l], i[l], pr[l], pi[l]);
@@ -69,6 +86,7 @@ fn driven_step<const FMA: bool>(r: &mut Lane, i: &mut Lane, pr: &Lane, pi: &Lane
 /// Driven: per sample, s ← b·x[t] + p·s, then acc[t] += Re s. Two chunks at a time, as `decay_body`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn driven_body<const FMA: bool>(
     sr: &mut [Lane],
     si: &mut [Lane],
@@ -158,10 +176,130 @@ fn driven_ramp_avx2(
     driven_ramp_body::<true>(sr, si, pr, pi, br, bi, dbr, dbi, x, acc)
 }
 
+/// NEON tiling by threes: eight arrays × three chunks × one four-lane vector = 24 state
+/// vectors, leaving room for acc, x and temporaries (four chunks would be 32 and spill).
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "neon")]
+fn driven_ramp_neon(
+    sr: &mut [Lane],
+    si: &mut [Lane],
+    pr: &[Lane],
+    pi: &[Lane],
+    br: &mut [Lane],
+    bi: &mut [Lane],
+    dbr: &[Lane],
+    dbi: &[Lane],
+    x: &[f32],
+    acc: &mut [Lane],
+) {
+    let n = sr
+        .len()
+        .min(si.len())
+        .min(pr.len())
+        .min(pi.len())
+        .min(br.len())
+        .min(bi.len())
+        .min(dbr.len())
+        .min(dbi.len());
+    let samples = acc.len().min(x.len());
+    let srp = sr.as_mut_ptr() as *mut f32;
+    let sip = si.as_mut_ptr() as *mut f32;
+    let prp = pr.as_ptr() as *const f32;
+    let pip = pi.as_ptr() as *const f32;
+    let brp = br.as_mut_ptr() as *mut f32;
+    let bip = bi.as_mut_ptr() as *mut f32;
+    let dbrp = dbr.as_ptr() as *const f32;
+    let dbip = dbi.as_ptr() as *const f32;
+    let xp = x.as_ptr();
+    let accp = acc.as_mut_ptr() as *mut f32;
+    let mut base = 0;
+    unsafe {
+        while base + 3 <= n {
+            for g in 0..4 {
+                let z = vdupq_n_f32(0.0);
+                let (mut rr, mut ii) = ([z; 3], [z; 3]);
+                let (mut p_r, mut p_i) = ([z; 3], [z; 3]);
+                let (mut b_r, mut b_i) = ([z; 3], [z; 3]);
+                let (mut db_r, mut db_i) = ([z; 3], [z; 3]);
+                for m in 0..3 {
+                    let o = (base + m) * 16 + g * 4;
+                    rr[m] = vld1q_f32(srp.add(o));
+                    ii[m] = vld1q_f32(sip.add(o));
+                    p_r[m] = vld1q_f32(prp.add(o));
+                    p_i[m] = vld1q_f32(pip.add(o));
+                    b_r[m] = vld1q_f32(brp.add(o));
+                    b_i[m] = vld1q_f32(bip.add(o));
+                    db_r[m] = vld1q_f32(dbrp.add(o));
+                    db_i[m] = vld1q_f32(dbip.add(o));
+                }
+                for t in 0..samples {
+                    let xv = vld1q_dup_f32(xp.add(t));
+                    let pa = accp.add(t * 16 + g * 4);
+                    let mut a = vld1q_f32(pa);
+                    for m in 0..3 {
+                        b_r[m] = vaddq_f32(b_r[m], db_r[m]);
+                        b_i[m] = vaddq_f32(b_i[m], db_i[m]);
+                        let (re, im) = neon_cmul(rr[m], ii[m], p_r[m], p_i[m]);
+                        let nr = vfmaq_f32(re, b_r[m], xv);
+                        let ni = vfmaq_f32(im, b_i[m], xv);
+                        rr[m] = nr;
+                        ii[m] = ni;
+                        a = vaddq_f32(a, nr);
+                    }
+                    vst1q_f32(pa, a);
+                }
+                for m in 0..3 {
+                    let o = (base + m) * 16 + g * 4;
+                    vst1q_f32(srp.add(o), rr[m]);
+                    vst1q_f32(sip.add(o), ii[m]);
+                    vst1q_f32(brp.add(o), b_r[m]);
+                    vst1q_f32(bip.add(o), b_i[m]);
+                }
+            }
+            base += 3;
+        }
+    }
+    if base < n {
+        driven_ramp_body::<true>(
+            &mut sr[base..n],
+            &mut si[base..n],
+            &pr[base..n],
+            &pi[base..n],
+            &mut br[base..n],
+            &mut bi[base..n],
+            &dbr[base..n],
+            &dbi[base..n],
+            x,
+            acc,
+        );
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 fn decay_avx2(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], acc: &mut [Lane]) {
     decay_body::<true>(sr, si, pr, pi, acc)
+}
+
+/// Normal 16-lane chunk loop: LLVM vectorizes it into four NEON vectors with no spills
+/// (FMA is part of the aarch64 baseline).
+#[cfg(target_arch = "aarch64")]
+fn decay_neon(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], acc: &mut [Lane]) {
+    let n = sr.len().min(si.len()).min(pr.len()).min(pi.len());
+    for c in 0..n {
+        let (mut r, mut i) = (sr[c], si[c]);
+        let (p_r, p_i) = (&pr[c], &pi[c]);
+        for a in acc.iter_mut() {
+            for l in 0..LANES {
+                a[l] += r[l];
+                let (nr, ni) = cmul::<true>(r[l], i[l], p_r[l], p_i[l]);
+                r[l] = nr;
+                i[l] = ni;
+            }
+        }
+        (sr[c], si[c]) = (r, i);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -169,6 +307,28 @@ fn decay_avx2(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], acc: &
 #[allow(clippy::too_many_arguments)]
 fn driven_avx2(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], br: &[Lane], bi: &[Lane], x: &[f32], acc: &mut [Lane]) {
     driven_body::<true>(sr, si, pr, pi, br, bi, x, acc)
+}
+
+/// Normal 16-lane chunk loop: LLVM vectorizes it into four NEON vectors with no spills.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn driven_neon(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], br: &[Lane], bi: &[Lane], x: &[f32], acc: &mut [Lane]) {
+    let n = sr.len().min(si.len()).min(pr.len()).min(pi.len()).min(br.len()).min(bi.len());
+    for c in 0..n {
+        let (mut r, mut i) = (sr[c], si[c]);
+        let (p_r, p_i, b_r, b_i) = (&pr[c], &pi[c], &br[c], &bi[c]);
+        for (a, &x) in acc.iter_mut().zip(x) {
+            for l in 0..LANES {
+                let (pr_, pi_) = cmul::<true>(r[l], i[l], p_r[l], p_i[l]);
+                let nr = b_r[l].mul_add(x, pr_);
+                let ni = b_i[l].mul_add(x, pi_);
+                r[l] = nr;
+                i[l] = ni;
+                a[l] += nr;
+            }
+        }
+        (sr[c], si[c]) = (r, i);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -230,6 +390,11 @@ pub fn decay(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], acc: &m
         // SAFETY: the CPU supports AVX2 and FMA (checked above)
         return unsafe { decay_avx2(sr, si, pr, pi, acc) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return decay_neon(sr, si, pr, pi, acc);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     decay_body::<PORTABLE_FMA>(sr, si, pr, pi, acc)
 }
 
@@ -240,6 +405,11 @@ pub fn driven(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], br: &[
         // SAFETY: the CPU supports AVX2 and FMA (checked above)
         return unsafe { driven_avx2(sr, si, pr, pi, br, bi, x, acc) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return driven_neon(sr, si, pr, pi, br, bi, x, acc);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     driven_body::<PORTABLE_FMA>(sr, si, pr, pi, br, bi, x, acc)
 }
 
@@ -261,6 +431,12 @@ pub fn driven_ramp(
         // SAFETY: the CPU supports AVX2 and FMA (checked above)
         return unsafe { driven_ramp_avx2(sr, si, pr, pi, br, bi, dbr, dbi, x, acc) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is part of the aarch64 baseline
+        return unsafe { driven_ramp_neon(sr, si, pr, pi, br, bi, dbr, dbi, x, acc) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     driven_ramp_body::<PORTABLE_FMA>(sr, si, pr, pi, br, bi, dbr, dbi, x, acc)
 }
 
