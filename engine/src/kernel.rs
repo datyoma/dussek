@@ -372,6 +372,37 @@ fn cmac_avx2(acc: &mut [realfft::num_complex::Complex32], x: &[realfft::num_comp
     cmac_body::<true>(&mut acc[4 * quads..n], &x[4 * quads..n], &h[4 * quads..n]);
 }
 
+/// NEON spectral products: 32 complexes per outer step (eight unrolled four-complex
+/// groups), `ld2`/`st2` keeping real and imaginary in separate vector lanes.
+///
+/// The real product is written as `acc - fms(xi·hi, xr, hr)`: `fms` gives
+/// `round(xi·hi - xr·hr)`, whose negation is the `fma(xr, hr, -round(xi·hi))` product
+/// the scalar kernel defines, and the subtraction folds the negation into the `acc` add.
+#[cfg(target_arch = "aarch64")]
+fn cmac_neon(acc: &mut [realfft::num_complex::Complex32], x: &[realfft::num_complex::Complex32], h: &[realfft::num_complex::Complex32]) {
+    let n = acc.len().min(x.len()).min(h.len());
+    let groups = n / 32;
+    unsafe {
+        let (pa, px, ph) = (acc.as_mut_ptr() as *mut f32, x.as_ptr() as *const f32, h.as_ptr() as *const f32);
+        for q in 0..groups {
+            for k in 0..8 {
+                let o = 64 * q + 8 * k;
+                let a = vld2q_f32(px.add(o));
+                let (xr, xi) = (a.0, a.1);
+                let b = vld2q_f32(ph.add(o));
+                let (hr, hi) = (b.0, b.1);
+                let c = vld2q_f32(pa.add(o));
+                let (ar, ai) = (c.0, c.1);
+                let ar = vsubq_f32(ar, vfmsq_f32(vmulq_f32(xi, hi), xr, hr));
+                let ai = vaddq_f32(ai, vfmaq_f32(vmulq_f32(xi, hr), xr, hi));
+                vst2q_f32(pa.add(o), float32x4x2_t(ar, ai));
+            }
+        }
+    }
+    let done = 32 * groups;
+    cmac_body::<PORTABLE_FMA>(&mut acc[done..n], &x[done..n], &h[done..n]);
+}
+
 /// acc[k] += x[k] · h[k] over complex spectra (AVX2+FMA where the CPU has it).
 pub fn cmac(acc: &mut [realfft::num_complex::Complex32], x: &[realfft::num_complex::Complex32], h: &[realfft::num_complex::Complex32]) {
     #[cfg(target_arch = "x86_64")]
@@ -379,6 +410,11 @@ pub fn cmac(acc: &mut [realfft::num_complex::Complex32], x: &[realfft::num_compl
         // SAFETY: the CPU supports AVX2 and FMA (checked above)
         return unsafe { cmac_avx2(acc, x, h) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return cmac_neon(acc, x, h);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     cmac_body::<PORTABLE_FMA>(acc, x, h)
 }
 
@@ -466,12 +502,51 @@ fn lane_sums_avx2(acc: &[Lane], out: &mut [f64]) {
     lane_sums_body(acc, out)
 }
 
+/// NEON pairwise sums, four samples unrolled: 16 f32 → 8 f64 vectors, the same
+/// `v[i] += v[i + half]` tree as `lane_sums_body`, then `out += v[0]`.
+#[cfg(target_arch = "aarch64")]
+fn lane_sums_neon(acc: &[Lane], out: &mut [f64]) {
+    let n = acc.len().min(out.len());
+    let groups = n / 4;
+    unsafe {
+        let (ap, op) = (acc.as_ptr() as *const f32, out.as_mut_ptr());
+        for g in 0..groups {
+            for j in 0..4 {
+                let i = 4 * g + j;
+                let p = ap.add(i * 16);
+                let v0 = vld1q_f32(p);
+                let v1 = vld1q_f32(p.add(4));
+                let v2 = vld1q_f32(p.add(8));
+                let v3 = vld1q_f32(p.add(12));
+                let e = vaddq_f64(
+                    vaddq_f64(
+                        vaddq_f64(vcvt_f64_f32(vget_low_f32(v0)), vcvt_f64_f32(vget_high_f32(v0))),
+                        vaddq_f64(vcvt_f64_f32(vget_low_f32(v2)), vcvt_f64_f32(vget_high_f32(v2))),
+                    ),
+                    vaddq_f64(
+                        vaddq_f64(vcvt_f64_f32(vget_low_f32(v1)), vcvt_f64_f32(vget_high_f32(v1))),
+                        vaddq_f64(vcvt_f64_f32(vget_low_f32(v3)), vcvt_f64_f32(vget_high_f32(v3))),
+                    ),
+                );
+                *op.add(i) += vaddvq_f64(e);
+            }
+        }
+    }
+    let done = 4 * groups;
+    lane_sums_body(&acc[done..n], &mut out[done..n]);
+}
+
 pub fn lane_sums(acc: &[Lane], out: &mut [f64]) {
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
         // SAFETY: the CPU supports AVX2 and FMA (checked above)
         return unsafe { lane_sums_avx2(acc, out) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return lane_sums_neon(acc, out);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     lane_sums_body(acc, out)
 }
 
