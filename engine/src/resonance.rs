@@ -37,6 +37,173 @@ pub struct KeyState {
     pub engage: f64,
 }
 
+/// Preallocated per-worker scratch for parallel `Bank::exclude_into` calls.
+pub struct ExcludeScratch {
+    pack: [Vec<Lane>; 8],
+    pub(crate) less: Vec<f32>,
+    pub(crate) acc: Vec<Lane>,
+    late_r: Vec<Lane>,
+    late_i: Vec<Lane>,
+}
+
+impl ExcludeScratch {
+    pub(crate) fn prepare(&mut self, n: usize, chunks: usize) {
+        self.less[..n].fill(0.0);
+        self.acc[..n].fill([0.0; LANES]);
+        self.late_r[..chunks].fill([0.0; LANES]);
+        self.late_i[..chunks].fill([0.0; LANES]);
+    }
+
+    pub(crate) fn supports(&self, chunks: usize) -> bool {
+        self.late_r.len() >= chunks
+    }
+}
+
+/// A disjoint chunk range of the sympathetic bank's drive recursion, runnable by a worker.
+pub(crate) struct DriveChunkJob {
+    sr: *mut Lane,
+    si: *mut Lane,
+    pr: *const Lane,
+    pi: *const Lane,
+    br: *mut Lane,
+    bi: *mut Lane,
+    dbr: *const Lane,
+    dbi: *const Lane,
+    fades: *const bool,
+    chunks: usize,
+    x: *const f32,
+    x_len: usize,
+    out: *mut Lane,
+    use_fades: bool,
+}
+
+// SAFETY: the chunk ranges are disjoint; planes are read-only; x/out live through the batch.
+unsafe impl Send for DriveChunkJob {}
+unsafe impl Sync for DriveChunkJob {}
+
+impl DriveChunkJob {
+    pub(crate) unsafe fn run(&self) {
+        let n = self.chunks;
+        let sr = unsafe { std::slice::from_raw_parts_mut(self.sr, n) };
+        let si = unsafe { std::slice::from_raw_parts_mut(self.si, n) };
+        let pr = unsafe { std::slice::from_raw_parts(self.pr, n) };
+        let pi = unsafe { std::slice::from_raw_parts(self.pi, n) };
+        let br = unsafe { std::slice::from_raw_parts_mut(self.br, n) };
+        let bi = unsafe { std::slice::from_raw_parts_mut(self.bi, n) };
+        let dbr = unsafe { std::slice::from_raw_parts(self.dbr, n) };
+        let dbi = unsafe { std::slice::from_raw_parts(self.dbi, n) };
+        let x = unsafe { std::slice::from_raw_parts(self.x, self.x_len) };
+        let out = unsafe { std::slice::from_raw_parts_mut(self.out, self.x_len) };
+        let fades = if self.use_fades {
+            Some(unsafe { std::slice::from_raw_parts(self.fades, n) })
+        } else {
+            None
+        };
+        drive_chunks(sr, si, pr, pi, br, bi, dbr, dbi, fades, x, out);
+    }
+}
+
+fn drive_chunks(
+    sr: &mut [Lane],
+    si: &mut [Lane],
+    pr: &[Lane],
+    pi: &[Lane],
+    br: &mut [Lane],
+    bi: &mut [Lane],
+    dbr: &[Lane],
+    dbi: &[Lane],
+    fades: Option<&[bool]>,
+    x: &[f32],
+    acc: &mut [Lane],
+) {
+    let n = sr.len();
+    let Some(fades) = fades else {
+        kernel::driven(sr, si, pr, pi, br, bi, x, acc);
+        return;
+    };
+    let mut a = 0;
+    while a < n {
+        let f = fades[a];
+        let mut b = a + 1;
+        while b < n && fades[b] == f {
+            b += 1;
+        }
+        if f {
+            kernel::driven_ramp(&mut sr[a..b], &mut si[a..b], &pr[a..b], &pi[a..b], &mut br[a..b], &mut bi[a..b], &dbr[a..b], &dbi[a..b], x, acc);
+        } else {
+            kernel::driven(&mut sr[a..b], &mut si[a..b], &pr[a..b], &pi[a..b], &br[a..b], &bi[a..b], x, acc);
+        }
+        a = b;
+    }
+}
+
+fn empty_pack(chunks: usize) -> [Vec<Lane>; 8] {
+    std::array::from_fn(|_| vec![[0.0; LANES]; chunks])
+}
+
+/// Shared implementation of serial `Bank::exclude` and parallel `Bank::exclude_into`:
+/// pack `key`'s active resonators into `pack`, run them on `less`, write the output to `acc`,
+/// and leave their end states in `late_r`/`late_i`. Returns whether anything ran.
+fn exclude_core(
+    bank: &Bank,
+    key: usize,
+    less: &[f32],
+    pack: &mut [Vec<Lane>; 8],
+    acc: &mut [Lane],
+    late_r: &mut [Lane],
+    late_i: &mut [Lane],
+) -> bool {
+    let ids = bank.first[key]..bank.first[key + 1];
+    let len = less.len() as f32;
+    let (mut m, mut fades) = (0, false);
+    let [sr, si, pr, pi, br, bi, dbr, dbi] = pack;
+    for id in ids.clone() {
+        if bank.pos[id] == NONE {
+            continue;
+        }
+        let p = bank.pos[id] as usize;
+        let (c, l, tc, tl) = (p / LANES, p % LANES, m / LANES, m % LANES);
+        if tl == 0 {
+            for a in [&mut *sr, &mut *si, &mut *pr, &mut *pi, &mut *br, &mut *bi, &mut *dbr, &mut *dbi] {
+                a[tc] = [0.0; LANES];
+            }
+        }
+        pr[tc][tl] = bank.pr[c][l];
+        pi[tc][tl] = bank.pi[c][l];
+        br[tc][tl] = bank.br[c][l];
+        bi[tc][tl] = bank.bi[c][l];
+        if bank.fading[id] {
+            // the drive's step as `run` takes it
+            let target = if bank.state[key].driven && bank.freq[id] <= bank.limit { 1.0 } else { 0.0 };
+            let step = (toward(bank.share[p], target, bank.ramp_step * len) - bank.share[p]) / len;
+            dbr[tc][tl] = bank.b[id].0 * bank.coupling * step;
+            dbi[tc][tl] = bank.b[id].1 * bank.coupling * step;
+            fades = true;
+        }
+        m += 1;
+    }
+    if m == 0 || less.is_empty() {
+        return false;
+    }
+    let c = m.div_ceil(LANES);
+    if fades {
+        kernel::driven_ramp(&mut sr[..c], &mut si[..c], &pr[..c], &pi[..c], &mut br[..c], &mut bi[..c], &mut dbr[..c], &mut dbi[..c], less, acc);
+    } else {
+        kernel::driven(&mut sr[..c], &mut si[..c], &pr[..c], &pi[..c], &br[..c], &bi[..c], less, acc);
+    }
+    let mut k = 0;
+    for id in ids {
+        if bank.pos[id] == NONE {
+            continue;
+        }
+        let p = bank.pos[id] as usize;
+        late_r[p / LANES][p % LANES] = sr[k / LANES][k % LANES];
+        late_i[p / LANES][p % LANES] = si[k / LANES][k % LANES];
+        k += 1;
+    }
+    true
+}
+
 pub struct Bank {
     // per resonator id (keys in order, `first[key]..first[key + 1]`)
     first: Vec<usize>,
@@ -128,7 +295,7 @@ impl Bank {
         let chunks = kernel::padded(total) / LANES;
         let z = || vec![[0.0f32; LANES]; chunks];
         let widest = first.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
-        let pack = std::array::from_fn(|_| vec![[0.0f32; LANES]; kernel::padded(widest) / LANES]);
+        let pack = empty_pack(kernel::padded(widest) / LANES);
         Bank {
             first,
             freq,
@@ -321,84 +488,67 @@ impl Bank {
     /// samples, with `less` = minus that force. The resonators are linear, so their response to it
     /// from rest is added: its output to the lanes now, its end state after `run`.
     pub fn exclude(&mut self, key: usize, less: &[f32], acc: &mut [Lane]) {
-        let ids = self.first[key]..self.first[key + 1];
-        let len = less.len() as f32;
-        let (mut m, mut fades) = (0, false);
-        let [sr, si, pr, pi, br, bi, dbr, dbi] = &mut self.pack;
-        for id in ids.clone() {
-            if self.pos[id] == NONE {
-                continue;
-            }
-            let p = self.pos[id] as usize;
-            let (c, l, tc, tl) = (p / LANES, p % LANES, m / LANES, m % LANES);
-            if tl == 0 {
-                for a in [&mut *sr, &mut *si, &mut *pr, &mut *pi, &mut *br, &mut *bi, &mut *dbr, &mut *dbi] {
-                    a[tc] = [0.0; LANES];
-                }
-            }
-            pr[tc][tl] = self.pr[c][l];
-            pi[tc][tl] = self.pi[c][l];
-            br[tc][tl] = self.br[c][l];
-            bi[tc][tl] = self.bi[c][l];
-            if self.fading[id] {
-                // the drive's step as `run` takes it
-                let target = if self.state[key].driven && self.freq[id] <= self.limit { 1.0 } else { 0.0 };
-                let step = (toward(self.share[p], target, self.ramp_step * len) - self.share[p]) / len;
-                dbr[tc][tl] = self.b[id].0 * self.coupling * step;
-                dbi[tc][tl] = self.b[id].1 * self.coupling * step;
-                fades = true;
-            }
-            m += 1;
+        // `exclude_core` reads the bank's metadata while writing these three buffers; move them
+        // out so the immutable borrow of the metadata and the mutable borrows can coexist.
+        let mut pack = std::mem::take(&mut self.pack);
+        let mut late_r = std::mem::take(&mut self.late_r);
+        let mut late_i = std::mem::take(&mut self.late_i);
+        let ran = exclude_core(self, key, less, &mut pack, acc, &mut late_r, &mut late_i);
+        self.pack = pack;
+        self.late_r = late_r;
+        self.late_i = late_i;
+        if ran {
+            self.late = true;
         }
-        if m == 0 || less.is_empty() {
+    }
+
+    pub(crate) fn active_chunks(&self) -> usize {
+        self.n.div_ceil(LANES)
+    }
+
+    pub(crate) fn new_exclude_scratch(&self, max_n: usize) -> ExcludeScratch {
+        let chunks = self.sr.len();
+        ExcludeScratch {
+            pack: empty_pack(self.pack[0].len()),
+            less: vec![0.0; max_n],
+            acc: vec![[0.0; LANES]; max_n],
+            late_r: vec![[0.0; LANES]; chunks],
+            late_i: vec![[0.0; LANES]; chunks],
+        }
+    }
+
+    /// Immutable-bank variant of `exclude` for parallel callers: writes exclusion output into
+    /// `scratch.acc` and the key's end states into `scratch.late_r/late_i`.
+    pub(crate) fn exclude_into(&self, key: usize, n: usize, scratch: &mut ExcludeScratch) {
+        let ExcludeScratch { pack, less, acc, late_r, late_i } = scratch;
+        exclude_core(self, key, &less[..n], pack, &mut acc[..n], late_r, late_i);
+    }
+
+    /// Merge the per-worker late states from `exclude_into` into the bank.
+    pub(crate) fn merge_exclude_scratch(&mut self, workers: &[ExcludeScratch]) {
+        let chunks = self.n.div_ceil(LANES);
+        if chunks == 0 {
             return;
         }
-        let c = m.div_ceil(LANES);
-        if fades {
-            kernel::driven_ramp(&mut sr[..c], &mut si[..c], &pr[..c], &pi[..c], &mut br[..c], &mut bi[..c], &dbr[..c], &dbi[..c], less, acc);
-        } else {
-            kernel::driven(&mut sr[..c], &mut si[..c], &pr[..c], &pi[..c], &br[..c], &bi[..c], less, acc);
-        }
-        let mut k = 0;
-        for id in ids {
-            if self.pos[id] == NONE {
-                continue;
+        for c in 0..chunks {
+            let (mut lr, mut li) = ([0.0f32; LANES], [0.0f32; LANES]);
+            for w in workers {
+                if !w.supports(chunks) {
+                    continue;
+                }
+                let (wr, wi) = (&w.late_r[c], &w.late_i[c]);
+                for l in 0..LANES {
+                    lr[l] += wr[l];
+                    li[l] += wi[l];
+                }
             }
-            let p = self.pos[id] as usize;
-            self.late_r[p / LANES][p % LANES] = sr[k / LANES][k % LANES];
-            self.late_i[p / LANES][p % LANES] = si[k / LANES][k % LANES];
-            k += 1;
+            self.late_r[c] = lr;
+            self.late_i[c] = li;
         }
         self.late = true;
     }
 
-    /// Run acc.len() samples driven by x; the bank's bridge force goes into the lanes.
-    pub fn run(&mut self, x: &[f32], acc: &mut [Lane]) {
-        self.drive(x, acc);
-        if self.late {
-            self.late = false;
-            let c = self.n.div_ceil(LANES);
-            for (s, late) in [(&mut self.sr, &mut self.late_r), (&mut self.si, &mut self.late_i)] {
-                for (s, late) in s[..c].iter_mut().zip(&mut late[..c]) {
-                    for (s, late) in s.iter_mut().zip(late) {
-                        *s += std::mem::take(late);
-                    }
-                }
-            }
-        }
-    }
-
-    fn drive(&mut self, x: &[f32], acc: &mut [Lane]) {
-        if self.n == 0 || x.is_empty() {
-            return;
-        }
-        let c = self.n.div_ceil(LANES);
-        if self.ramp.is_empty() {
-            kernel::driven(&mut self.sr[..c], &mut self.si[..c], &self.pr[..c], &self.pi[..c], &self.br[..c], &self.bi[..c], x, acc);
-            return;
-        }
-        // drives fading: their resonators' chunks with the drive moving sample by sample
-        let len = x.len() as f32;
+    fn prepare_drive_fades(&mut self, c: usize, len: f32) {
         self.chunk_fades[..c].fill(false);
         for &id in &self.ramp {
             let p = self.pos[id as usize];
@@ -414,21 +564,90 @@ impl Bank {
             self.dbi[ch][l] = self.b[id].1 * self.coupling * (end - g) / len;
             self.chunk_fades[ch] = true;
         }
-        let mut a = 0;
-        while a < c {
-            let fades = self.chunk_fades[a];
-            let mut b = a + 1;
-            while b < c && self.chunk_fades[b] == fades {
-                b += 1;
-            }
-            if fades {
-                kernel::driven_ramp(&mut self.sr[a..b], &mut self.si[a..b], &self.pr[a..b], &self.pi[a..b], &mut self.br[a..b], &mut self.bi[a..b], &self.dbr[a..b], &self.dbi[a..b], x, acc);
-            } else {
-                kernel::driven(&mut self.sr[a..b], &mut self.si[a..b], &self.pr[a..b], &self.pi[a..b], &self.br[a..b], &self.bi[a..b], x, acc);
-            }
-            a = b;
+    }
+
+    pub(crate) fn prepare_drive_parallel(&mut self, len: f32) -> bool {
+        if self.ramp.is_empty() {
+            return false;
         }
-        self.advance_ramp(len);
+        let c = self.n.div_ceil(LANES);
+        self.prepare_drive_fades(c, len);
+        true
+    }
+
+    pub(crate) fn drive_job(&mut self, lo: usize, hi: usize, x: *const f32, x_len: usize, out: *mut Lane, use_fades: bool) -> DriveChunkJob {
+        let n = hi - lo;
+        DriveChunkJob {
+            sr: unsafe { self.sr.as_mut_ptr().add(lo) },
+            si: unsafe { self.si.as_mut_ptr().add(lo) },
+            pr: unsafe { self.pr.as_ptr().add(lo) },
+            pi: unsafe { self.pi.as_ptr().add(lo) },
+            br: unsafe { self.br.as_mut_ptr().add(lo) },
+            bi: unsafe { self.bi.as_mut_ptr().add(lo) },
+            dbr: unsafe { self.dbr.as_ptr().add(lo) },
+            dbi: unsafe { self.dbi.as_ptr().add(lo) },
+            fades: if use_fades { unsafe { self.chunk_fades.as_ptr().add(lo) } } else { std::ptr::null() },
+            chunks: n,
+            x,
+            x_len,
+            out,
+            use_fades,
+        }
+    }
+
+    fn add_late_states(&mut self) {
+        if self.late {
+            self.late = false;
+            let c = self.n.div_ceil(LANES);
+            for (s, late) in [(&mut self.sr, &mut self.late_r), (&mut self.si, &mut self.late_i)] {
+                for (s, late) in s[..c].iter_mut().zip(&mut late[..c]) {
+                    for (s, late) in s.iter_mut().zip(late) {
+                        *s += std::mem::take(late);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish_drive_parallel(&mut self, len: usize, use_fades: bool) {
+        if use_fades {
+            self.advance_ramp(len as f32);
+        }
+        self.add_late_states();
+    }
+
+    /// Run acc.len() samples driven by x; the bank's bridge force goes into the lanes.
+    pub fn run(&mut self, x: &[f32], acc: &mut [Lane]) {
+        self.drive(x, acc);
+        self.add_late_states();
+    }
+
+    fn drive(&mut self, x: &[f32], acc: &mut [Lane]) {
+        if self.n == 0 || x.is_empty() {
+            return;
+        }
+        let c = self.n.div_ceil(LANES);
+        let use_fades = !self.ramp.is_empty();
+        if use_fades {
+            self.prepare_drive_fades(c, x.len() as f32);
+        }
+        let fades = use_fades.then_some(&self.chunk_fades[..c]);
+        drive_chunks(
+            &mut self.sr[..c],
+            &mut self.si[..c],
+            &self.pr[..c],
+            &self.pi[..c],
+            &mut self.br[..c],
+            &mut self.bi[..c],
+            &self.dbr[..c],
+            &self.dbi[..c],
+            fades,
+            x,
+            acc,
+        );
+        if use_fades {
+            self.advance_ramp(x.len() as f32);
+        }
     }
 
     /// The fading drives `n` samples on (as `run` moved them): their shares and exact drives

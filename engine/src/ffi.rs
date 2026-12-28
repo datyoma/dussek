@@ -1,9 +1,10 @@
 //! C interface for the plugin wrapper (`plugin/dussek.h`).
 //!
-//! Threading: `pe_create`/`pe_destroy` and the cache functions load and free (not
-//! real-time safe; call them from a worker thread). All other functions are real-time safe and must be called from one
-//! thread at a time (the audio thread). Events are timed in frames relative to the
-//! start of the next `pe_process` call and must be given in time order.
+//! Threading: `pe_create`/`pe_destroy`, `pe_set_render_threads` and the cache functions load, free
+//! or spawn workers (not real-time safe; call them from a worker thread, with the engine not in use).
+//! All other functions are real-time safe and must be called from one thread at a time (the audio
+//! thread). Events are timed in frames relative to the start of the next `pe_process` call and must
+//! be given in time order.
 
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -607,6 +608,20 @@ pub unsafe extern "C" fn pe_create_morph(
             write_error(err, err_len, "internal error while loading the instrument");
             std::ptr::null_mut()
         }
+    }
+}
+
+/// Set the render thread count, the calling thread included (clamped to `1..=8`; 1 is the serial
+/// path). Not real-time safe: spawns or joins render workers; call only on an engine no other
+/// thread is using, before it starts playing.
+///
+/// # Safety
+/// `e` must be null or a live engine not in use by another thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_set_render_threads(e: *mut PeEngine, threads: u32) {
+    // SAFETY: the caller passes a live engine not in use elsewhere
+    if let Some(e) = unsafe { e.as_mut() } {
+        e.engine.set_render_threads(threads as usize);
     }
 }
 
@@ -2075,6 +2090,26 @@ mod tests {
             assert!(!(*b).curve.is_straight());
             pe_destroy(a);
             pe_destroy(b);
+        }
+    }
+
+    #[test]
+    fn render_threads_reach_the_engine() {
+        let dir = std::ffi::CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../instruments/registers_fixture")).unwrap();
+        // SAFETY: valid C string; a live engine, destroyed once
+        unsafe {
+            let e = pe_create(dir.as_ptr(), 48000.0, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
+            if e.is_null() {
+                return; // no export
+            }
+            assert_eq!((*e).engine.render_threads(), 1);
+            pe_set_render_threads(e, 2);
+            assert_eq!((*e).engine.render_threads(), 2);
+            pe_set_render_threads(e, 0);
+            assert_eq!((*e).engine.render_threads(), 1);
+            pe_set_render_threads(e, 99);
+            assert_eq!((*e).engine.render_threads(), crate::engine::MAX_RENDER_THREADS);
+            pe_destroy(e);
         }
     }
 

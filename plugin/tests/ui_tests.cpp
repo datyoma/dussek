@@ -506,16 +506,16 @@ TEST(dussek_s_ports_are_the_released_table)
     for (size_t i = 0; i < released.size() && i < now.size(); ++i)
         CHECK(now[i].line == released[i].line);
     const std::vector<uint32_t>& p = pe::ports(pe::PluginKind::Keys);
-    CHECK(p.size() == 86);
+    CHECK(p.size() == 87);
     for (uint32_t i = 0; i < 78 && i < p.size(); ++i)
         CHECK(p[i] == i && pe::toHost(pe::PluginKind::Keys, i) == i);
     CHECK(pe::toHost(pe::PluginKind::Keys, pe::kBassHardness) == 78);
     CHECK(pe::toInternal(pe::PluginKind::Keys, 78) == pe::kBassHardness);
-    const uint32_t added[] = { pe::kTrebleKnock, pe::kKnockTone, pe::kBassLevel, pe::kTrebleLevel, pe::kMidHardness, pe::kSilentBelow, pe::kDetail }; // after v0.5.1
-    for (uint32_t i = 0; i < 7; ++i)
+    const uint32_t added[] = { pe::kTrebleKnock, pe::kKnockTone, pe::kBassLevel, pe::kTrebleLevel, pe::kMidHardness, pe::kSilentBelow, pe::kDetail, pe::kRenderThreads }; // after v0.5.1
+    for (uint32_t i = 0; i < 8; ++i)
         CHECK(pe::toHost(pe::PluginKind::Keys, added[i]) == 79 + i && pe::toInternal(pe::PluginKind::Keys, 79 + i) == added[i]);
-    CHECK(pe::toHost(pe::PluginKind::Keys, pe::kDiagPedalIn) == 86); // the diagnostics after the ports (not locked)
-    CHECK(pe::hostCount(pe::PluginKind::Keys) == 86 + (pe::kTotalParams - pe::kParamCount));
+    CHECK(pe::toHost(pe::PluginKind::Keys, pe::kDiagPedalIn) == 87); // the diagnostics after the ports (not locked)
+    CHECK(pe::hostCount(pe::PluginKind::Keys) == 87 + (pe::kTotalParams - pe::kParamCount));
 }
 
 TEST(weidinger_s_ports_are_its_lock)
@@ -525,7 +525,7 @@ TEST(weidinger_s_ports_are_its_lock)
     CHECK(std::is_sorted(p.begin(), p.end()));
     for (uint32_t i = pe::kBrassMute; i <= pe::kAftertouchTo; ++i)
         CHECK(pe::hasPort(pe::PluginKind::Winds, i)); // every brass row
-    for (uint32_t i : { pe::kVolume, pe::kMicPosition, pe::kMicLX, pe::kMicRPitch, pe::kRoom, pe::kTemperamentKey })
+    for (uint32_t i : { pe::kVolume, pe::kMicPosition, pe::kMicLX, pe::kMicRPitch, pe::kRoom, pe::kTemperamentKey, pe::kRenderThreads })
         CHECK(pe::hasPort(pe::PluginKind::Winds, i));
     for (uint32_t i : { pe::kStop8, pe::kHammerHardness, pe::kBassHardness, pe::kTrebleKnock, pe::kKnockTone, pe::kBassLevel, pe::kTrebleLevel, pe::kMidHardness, pe::kSilentBelow, pe::kDetail, pe::kLid, pe::kMicWall, pe::kSustain, pe::kPrepMode })
         CHECK(!pe::hasPort(pe::PluginKind::Winds, i));
@@ -590,7 +590,7 @@ TEST(no_diagnostic_is_automatable)
 
 TEST(param_table_is_complete)
 {
-    CHECK(kParamCount == 101);
+    CHECK(kParamCount == 102);
     std::set<std::string> symbols;
     for (uint32_t i = 0; i < kParamCount; ++i) {
         const ParamInfo& p = paramInfo(i);
@@ -628,7 +628,8 @@ TEST(param_table_is_complete)
     CHECK(paramInfo(kBassLevel).group == kGroupInstrument && paramInfo(kTrebleLevel).group == kGroupInstrument);
     CHECK(kMidHardness == kTrebleLevel + 1 && paramInfo(kMidHardness).group == kGroupInstrument);
     CHECK(kSilentBelow == kMidHardness + 1 && paramInfo(kSilentBelow).group == kGroupInstrument);
-    CHECK(kDetail == kSilentBelow + 1 && kDetail + 1 == kParamCount && paramInfo(kDetail).group == kGroupInstrument);
+    CHECK(kDetail == kSilentBelow + 1 && kRenderThreads == kDetail + 1 && kRenderThreads + 1 == kParamCount);
+    CHECK(paramInfo(kDetail).group == kGroupInstrument && paramInfo(kRenderThreads).group == kGroupInstrument);
 }
 
 TEST(custom_mic_parameters)
@@ -1601,7 +1602,9 @@ TEST(reset_covers_every_parameter)
 {
     // the instrument is a state, not a parameter: Reset leaves it; and the Detail, the device's
     const std::vector<uint32_t> r = resetParams();
-    CHECK(r.size() == kParamCount - 1 && std::find(r.begin(), r.end(), (uint32_t)kDetail) == r.end());
+    CHECK(r.size() == kParamCount - 2);
+    CHECK(std::find(r.begin(), r.end(), (uint32_t)kDetail) == r.end());
+    CHECK(std::find(r.begin(), r.end(), (uint32_t)kRenderThreads) == r.end());
     for (uint32_t p : r)
         CHECK(p < kParamCount);
     CHECK(std::set<uint32_t>(r.begin(), r.end()).size() == r.size());
@@ -1913,7 +1916,7 @@ TEST(sweep_ignores_an_out_of_range_owner_pid)
 
 TEST(diagnostic_parameters_extend_the_table)
 {
-    CHECK(kParamCount == 101); // the user-visible table (diagnostics come after it)
+    CHECK(kParamCount == 102); // the user-visible table (diagnostics come after it)
     CHECK((uint32_t)kDiagPedalIn == (uint32_t)kParamCount);
     CHECK((uint32_t)kTotalParams == (uint32_t)kParamCount + 25);
     for (uint32_t i = kParamCount; i < kTotalParams; ++i) {
@@ -1962,6 +1965,35 @@ TEST(the_detail_slider_spans_every_zone)
     CHECK(parseValue(kDetail, "20", x) && x == 20.0f);
 }
 
+TEST(the_render_threads_parameter_is_a_runtime_device_control)
+{
+    const ParamInfo& p = paramInfo(kRenderThreads);
+    CHECK(std::string(p.symbol) == "render_threads" && std::string(p.name) == "Render threads");
+    CHECK(p.integer && !p.automatable && p.def == 1.0f && p.min == 1.0f && p.max == 8.0f);
+    CHECK(formatValue(kRenderThreads, 2.0f) == "2");
+    float x = 0;
+    CHECK(parseValue(kRenderThreads, "4", x) && x == 4.0f);
+    std::vector<float> v(kParamCount);
+    for (uint32_t i = 0; i < kParamCount; ++i)
+        v[i] = paramInfo(i).def;
+    CHECK(engineRenderThreads(v.data()) == 1);
+    v[kRenderThreads] = 4.0f;
+    CHECK(engineRenderThreads(v.data()) == 4);
+    v[kRenderThreads] = 0.0f;
+    CHECK(engineRenderThreads(v.data()) == 1);
+    v[kRenderThreads] = 99.0f;
+    CHECK(engineRenderThreads(v.data()) == 8);
+    v[kRenderThreads] = std::nanf("");
+    CHECK(engineRenderThreads(v.data()) == 1);
+    for (uint32_t profile : { 0u, kHarpA, kMar })
+        CHECK(paramActive(kRenderThreads, entryOf(profile), 0, 0));
+    const Layout l = computeLayout(900, 600, kTabExtras, ctxOf(0, 1, 0));
+    CHECK(l.rows.size() >= 2 && l.rows[l.rows.size() - 2].param == kDetail && l.rows.back().param == kRenderThreads);
+    // it is a preset-independent device parameter, like Detail
+    CHECK(isRuntimeParam(kDetail) && isRuntimeParam(kRenderThreads));
+    CHECK(!isRuntimeParam(kVolume) && !isRuntimeParam(kSilentBelow));
+}
+
 TEST(presets_leave_the_detail_alone)
 {
     std::vector<float> v(kParamCount);
@@ -1971,18 +2003,23 @@ TEST(presets_leave_the_detail_alone)
     // not written, not set by a file that carries it, no part of the match
     const Preset p = presetFrom(PluginKind::Keys, "x", PresetScope::All, 0, v.data(), {});
     for (const auto& [symbol, x] : p.values)
-        CHECK(symbol != "detail");
+        CHECK(symbol != "detail" && symbol != "render_threads");
     Preset q;
     q.scope = PresetScope::All;
-    q.values = { { "detail", 60.0f }, { "dynamics", 25.0f } };
+    q.values = { { "detail", 60.0f }, { "render_threads", 3.0f }, { "dynamics", 25.0f } };
     for (const auto& [i, x] : presetParams(PluginKind::Keys, q))
-        CHECK(i != kDetail && (i != kDynamics || x == 25.0f));
+        CHECK(i != kDetail && i != kRenderThreads && (i != kDynamics || x == 25.0f));
     const std::vector<const Preset*> offered = shippedFullPresets(PluginKind::Keys);
     CHECK(matchingPreset(PluginKind::Keys, offered, v.data()) == 0);
     v[kDetail] = 100.0f;
     CHECK(matchingPreset(PluginKind::Keys, offered, v.data()) == 0);
-    // a session from before it: nothing to restore, and none of Weidinger's
-    CHECK(runtimeParams(PluginKind::Keys, p).empty() && runtimeParams(PluginKind::Winds, q).empty());
+    // a session from before them: nothing to restore; Weidinger keeps only the shared one
+    CHECK(runtimeParams(PluginKind::Keys, p).empty());
+    const auto keysOwn = runtimeParams(PluginKind::Keys, q);
+    CHECK(keysOwn.size() == 2 && keysOwn[0].first == kDetail && keysOwn[0].second == 60.0f);
+    CHECK(keysOwn[1].first == kRenderThreads && keysOwn[1].second == 3.0f);
+    const auto windsOwn = runtimeParams(PluginKind::Winds, q);
+    CHECK(windsOwn.size() == 1 && windsOwn[0].first == kRenderThreads && windsOwn[0].second == 3.0f);
 }
 
 TEST(reset_leaves_the_diagnostics_alone)
@@ -4580,9 +4617,10 @@ TEST(default_size_fits_all_but_the_mics_tab)
             for (uint32_t prep = 0; prep < 6; ++prep)
                 for (Tab t : { kTabSound, kTabTuning, kTabCondition, kTabExtras }) {
                     const Layout l = computeLayout(kDefaultWidth, kDefaultHeight, t, ctxOf(p, mic, prep));
-                    // (the two preparations with the most rows: the last row, the Detail, takes a scroll)
+                    // (the CPU load group has two rows; the two preparations with the most rows take one
+                    // more row's scroll)
                     const bool tall = t == kTabExtras && (prep == 1 || prep == 4);
-                    CHECK(l.wide && maxScroll(l) <= (tall ? 26 : 0));
+                    CHECK(l.wide && maxScroll(l) <= (tall ? 52 : 26));
                 }
 }
 
@@ -4874,7 +4912,7 @@ TEST(the_detail_reaches_the_engine)
     // last on the Extras tab, on every kind of instrument
     CHECK(paramActive(kDetail, entryOf(0), 0, 0) && paramActive(kDetail, entryOf(kHarpA), 0, 0) && paramActive(kDetail, entryOf(kMar), 0, 0));
     const Layout l = computeLayout(900, 600, kTabExtras, ctxOf(0, 1, 0));
-    CHECK(!l.rows.empty() && l.rows.back().param == kDetail);
+    CHECK(l.rows.size() >= 2 && l.rows[l.rows.size() - 2].param == kDetail && l.rows.back().param == kRenderThreads);
 }
 
 TEST(the_default_settings_copy_as_a_short_command_line)
@@ -5087,8 +5125,8 @@ TEST(every_parameter_that_acts_shows_in_the_command_line)
                     continue;
                 const UiContext ctx = ctxOf(profile, mic, prep);
                 for (uint32_t p = 0; p < kParamCount; ++p) {
-                    if (p == kMicPosition || p == kPrepMode || p == kAudioInput || !paramVisible(p, ctx))
-                        continue;
+                    if (p == kMicPosition || p == kPrepMode || p == kAudioInput || p == kRenderThreads || !paramVisible(p, ctx))
+                        continue; // the device's render thread count does not change the rendered file
                     std::vector<float> v = defaults(profile, mic, prep);
                     if (p == kTemperamentKey)
                         v[kTemperament] = 1;
@@ -6562,7 +6600,7 @@ TEST(shipped_full_presets_name_exported_instruments)
         const std::string json = std::string(PE_INSTRUMENTS_DIR) + "/" + inst + "/instrument.json";
         CHECK(!inst.empty() && access(json.c_str(), R_OK) == 0);
         const std::vector<std::pair<uint32_t, float>> ps = pe::presetParams(PluginKind::Keys, *p);
-        CHECK(ps.size() == pe::kParamCount - 1); // all but the Detail
+        CHECK(ps.size() == pe::kParamCount - 2); // all but the runtime device parameters
         size_t set = 0;
         for (const auto& [sym, x] : p->values)
             for (const auto& [i, y] : ps)
@@ -6583,7 +6621,7 @@ TEST(a_full_preset_starts_from_the_defaults)
     p.values = { { "dynamics", 25.0f }, { "no_such_symbol", 1.0f } };
     p.states = { { "instrument", "somewhere" } };
     const std::vector<std::pair<uint32_t, float>> ps = pe::presetParams(PluginKind::Keys, p);
-    CHECK(ps.size() == pe::kParamCount - 1); // all but the Detail
+    CHECK(ps.size() == pe::kParamCount - 2); // all but the runtime device parameters
     for (const auto& [i, x] : ps)
         CHECK(x == (i == pe::kDynamics ? 25.0f : pe::paramInfo(i).def));
     const std::vector<std::pair<std::string, std::string>> st = pe::presetStates(p);
@@ -7386,7 +7424,7 @@ TEST(brass_tabs)
     const Layout l = computeLayout(kDefaultWidth, kDefaultHeight, kTabSound, c);
     for (const TabButton& t : l.tabs)
         shown.push_back(t.tab);
-    CHECK((shown == std::vector<Tab> { kTabSound, kTabPlayer, kTabTouch, kTabMics, kTabTuning, kTabMidi, kTabAbout }));
+    CHECK((shown == std::vector<Tab> { kTabSound, kTabPlayer, kTabTouch, kTabMics, kTabTuning, kTabExtras, kTabMidi, kTabAbout }));
 }
 
 TEST(player_tab_is_brass_only)
@@ -7719,8 +7757,8 @@ TEST(each_plugin_keeps_its_own_presets)
     for (uint32_t i = 0; i < kParamCount; ++i)
         v[i] = paramInfo(i).def;
     const Preset f = presetFrom(PluginKind::Winds, "Mine", PresetScope::All, 0, v, {});
-    CHECK(f.values.size() == pe::ports(PluginKind::Winds).size());
-    CHECK(presetFrom(PluginKind::Keys, "Mine", PresetScope::All, 0, v, {}).values.size() == 85);
+    CHECK(f.values.size() == pe::ports(PluginKind::Winds).size() - 1); // all but Render threads
+    CHECK(presetFrom(PluginKind::Keys, "Mine", PresetScope::All, 0, v, {}).values.size() == 85); // all but Detail and Render threads
 }
 
 TEST(a_learned_tie_wins_over_brass_s_default)
@@ -7980,6 +8018,7 @@ TEST(standalone_session_persists_instrument_parameters_states_and_ui_controls)
 
     StandaloneSession saved;
     values[kDetail] = 60.0f;
+    values[kRenderThreads] = 3.0f;
     saved.preset = sessionPreset(PluginKind::Keys, 0, values, states);
     saved.ui = formatUiState(ui);
     saved.hasUi = true;
@@ -7998,7 +8037,9 @@ TEST(standalone_session_persists_instrument_parameters_states_and_ui_controls)
     CHECK_NEAR(params[kHammerHardness].second, 15.0f, 1e-4f);
     // what a preset leaves alone, the session keeps
     const auto own = runtimeParams(PluginKind::Keys, loaded.preset);
-    CHECK(own.size() == 1 && own[0].first == kDetail && own[0].second == 60.0f);
+    CHECK(own.size() == 2);
+    CHECK(own[0].first == kDetail && own[0].second == 60.0f);
+    CHECK(own[1].first == kRenderThreads && own[1].second == 3.0f);
 
     const UiState restoredUi = parseUiState(loaded.ui.c_str());
     CHECK(restoredUi.tab == kTabMidi);

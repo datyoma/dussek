@@ -108,6 +108,13 @@ bool detailZoneValue(const std::string& name, float& out)
 
 float dbGain(float db) { return db <= kOffDb ? 0.0f : std::pow(10.0f, db / 20.0f); }
 
+uint32_t engineRenderThreads(const float* values)
+{
+    const ParamInfo& p = paramInfo(kRenderThreads);
+    const float v = std::isfinite(values[kRenderThreads]) ? values[kRenderThreads] : p.def;
+    return (uint32_t)std::max((long)p.min, std::min((long)p.max, rounded(v)));
+}
+
 PeParams engineParams(const float* values)
 {
     const float* v = values;

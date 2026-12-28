@@ -156,6 +156,9 @@ struct Run {
 fn run(inst: Instrument, sr: f64, sc: &Scenario, frames: usize, mic: dussek::mic::MicPosition) -> Result<Run, Box<dyn std::error::Error>> {
     let tuning = dussek::Tuning { mic, ..Default::default() };
     let mut engine = Engine::with_tuning(inst, sr, tuning)?;
+    if let Some(n) = std::env::var("BENCH_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        engine.set_render_threads(n);
+    }
     if let Some(detail) = std::env::var("BENCH_DETAIL").ok().and_then(|v| v.parse::<f32>().ok()) {
         engine.set_params(dussek::Params { detail, ..engine.params() });
     }
@@ -166,6 +169,14 @@ fn run(inst: Instrument, sr: f64, sc: &Scenario, frames: usize, mic: dussek::mic
     evs.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (t, e) in evs {
         engine.queue((t * sr) as u64, e);
+    }
+    if std::env::var_os("BENCH_READY").is_some() {
+        eprintln!("READY");
+        use std::io::Write;
+        std::io::stderr().flush().ok();
+        if let Some(w) = std::env::var("BENCH_WAIT").ok().and_then(|v| v.parse::<f64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_secs_f64(w));
+        }
     }
     let n = (sc.seconds * sr) as usize;
     let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
@@ -388,7 +399,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let frames: usize = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(64);
     let repeat: usize = std::env::var("BENCH_REPEAT").ok().map(|s| s.parse()).transpose()?.unwrap_or(1);
-    let sr = 48000.0;
+    let sr: f64 = std::env::var("BENCH_SR").ok().map(|s| s.parse()).transpose()?.unwrap_or(48000.0);
     let speed = Instrument::load(&args[1])?.velocity_speed;
     // BENCH_MIC=0/1/2: microphone position (zones from 1 on)
     let mic = dussek::mic::MicPosition::from_index(std::env::var("BENCH_MIC").ok().and_then(|s| s.parse().ok()).unwrap_or(0));

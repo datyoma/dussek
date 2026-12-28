@@ -45,6 +45,8 @@ enum Param : uint32_t {
     kSilentBelow,
     // and how much of the quiet partials runs, for a slower device (`isRuntimeParam`)
     kDetail,
+    // and how many threads render audio, the audio thread included (`isRuntimeParam`)
+    kRenderThreads,
     kParamCount
 };
 // per microphone pattern, yaw, pitch are consecutive: kMicLPattern + 3 * i + { 0, 1, 2 }
@@ -56,7 +58,7 @@ static_assert(kMicLYaw == kMicLPattern + 1 && kMicLPitch == kMicLPattern + 2 && 
     "pattern, yaw, pitch per microphone");
 
 /// The parameter describes the device, not the sound: presets and Reset leave it alone, sessions keep it.
-constexpr bool isRuntimeParam(uint32_t param) { return param == kDetail; }
+constexpr bool isRuntimeParam(uint32_t param) { return param == kDetail || param == kRenderThreads; }
 
 enum Group : uint32_t { kGroupInstrument, kGroupMics, kGroupTuning, kGroupNoises, kGroupCondition, kGroupDefects, kGroupPrepared, kGroupBrass, kGroupCount };
 

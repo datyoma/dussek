@@ -38,3 +38,4 @@
 35 glide_time 40 1200 220 ms a
 36 aftertouch_to 0 1 0 - ai
 37 air_added 0 100 0 % a
+38 render_threads 1 8 1 - i

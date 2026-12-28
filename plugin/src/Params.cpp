@@ -37,7 +37,7 @@ namespace {
 Group groupOf(uint32_t i)
 {
     return i == kTrebleKnock || i == kKnockTone ? kGroupNoises
-        : i == kBassHardness || i == kMidHardness || i == kSilentBelow || i == kDetail || i == kBassLevel || i == kTrebleLevel || i <= kMorphY ? kGroupInstrument
+        : i == kBassHardness || i == kMidHardness || i == kSilentBelow || i == kDetail || i == kRenderThreads || i == kBassLevel || i == kTrebleLevel || i <= kMorphY ? kGroupInstrument
         : i <= kRoom ? kGroupMics
         : i <= kUnisonWidth ? kGroupTuning
         : i <= kDamperFall ? kGroupNoises
@@ -279,6 +279,14 @@ ParamInfo make(uint32_t i)
                         "Simple (below) is audibly plainer: a duller top and less ringing along, down to under "
                         "half the load. It belongs to the device, not the "
                         "sound: presets and Reset leave it alone.";
+        p.integer = true;
+        break;
+    case kRenderThreads: set("Render threads", "render_threads", nullptr, 1, 1, 8);
+        p.description = "How many threads render the audio, including the audio thread itself: 1 is serial, 2 adds "
+                        "one helper, more split voices, convolutions and the sympathetic bank across helpers. It "
+                        "belongs to the device, not the sound: presets and Reset leave it alone. Changing it "
+                        "rebuilds the engine.";
+        p.automatable = false;
         p.integer = true;
         break;
     case kDynamics: set("Dynamics", "dynamics", "dB", 45, 10, 70);

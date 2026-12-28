@@ -376,12 +376,15 @@ protected:
         // audio thread both get here)
         const bool morphMoved = (index == kMorphX || index == kMorphY) && fShared[index].load() != value;
         const bool hardnessMoved = (index == kHammerHardness || index == kBassHardness || index == kMidHardness) && fShared[index].load() != value;
+        const bool threadsMoved = index == kRenderThreads && fShared[index].load() != value;
         fShared[index] = value;
         fTuningWatch.mark();
         if (morphMoved)
             fRequest.fetch_add(1); // the pad's point: the worker builds the morph there
         if (hardnessMoved && fHammerPiano.load(std::memory_order_relaxed))
             fRequest.fetch_add(1); // a hammer piano's hardness goes through the build, its loudness kept
+        if (threadsMoved)
+            fRequest.fetch_add(1); // the worker builds an engine with the new render thread count
     }
 
     void bufferSizeChanged(uint32_t newBufferSize) override
@@ -853,6 +856,8 @@ private:
                 if ((engine = pe_create_morph(ptrs.data(), weights.data(), (uint32_t)ptrs.size(), rate, &tuning, &felt, cache, err, sizeof(err))) == nullptr)
                     d_stderr2(DISTRHO_PLUGIN_NAME ": %s", err);
             }
+            if (engine != nullptr)
+                pe_set_render_threads(engine, engineRenderThreads(values));
             refineDue = engine != nullptr && pe_cache_provisional(cache);
             lock.lock();
             done = request;

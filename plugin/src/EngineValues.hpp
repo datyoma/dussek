@@ -40,6 +40,9 @@ constexpr float kDetailLight = 50.0f;
 /// the live parameters
 PeParams engineParams(const float* values);
 
+/// the engine's render thread count, the audio thread included (1 .. 8)
+uint32_t engineRenderThreads(const float* values);
+
 /// the lid as the engine takes it: 0 closed … 1 open (Lid), 2 taken off (Lid removed)
 double engineLid(const float* values);
 

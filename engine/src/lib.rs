@@ -20,6 +20,7 @@ pub mod motor;
 pub mod noise;
 pub mod physics;
 pub mod pillow;
+mod parallel;
 pub mod resample;
 pub mod resonance;
 pub mod roll;

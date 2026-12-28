@@ -1,10 +1,10 @@
 /*
  * C interface of the Rust engine (engine/src/ffi.rs).
  *
- * pe_create/pe_destroy and the cache functions load and free: not real-time safe, call
- * them from a worker thread. Everything else is real-time safe and must be called from one thread
- * at a time (the audio thread). Event frames are relative to the start of the next
- * pe_process call; give events in time order.
+ * pe_create/pe_destroy, pe_set_render_threads and the cache functions load, free or spawn workers:
+ * not real-time safe, call them from a worker thread (with the engine not in use). Everything else is
+ * real-time safe and must be called from one thread at a time (the audio thread). Event frames are
+ * relative to the start of the next pe_process call; give events in time order.
  */
 #ifndef DUSSEK_H
 #define DUSSEK_H
@@ -183,6 +183,9 @@ PeEngine* pe_create(const char* instrument_dir, double sample_rate, const PeTuni
  * cache keeps the last four edits. Other instruments ignore it. */
 PeEngine* pe_create_morph(const char* const* dirs, const float* weights, uint32_t count, double sample_rate,
     const PeTuning* tuning, const PeFelt* felt, PeCache* cache, char* err, size_t err_len);
+/* render thread count, the calling thread included (clamped 1..8; 1 is serial): not real-time safe
+ * (spawns or joins workers), call only on an engine no other thread is using, before it plays */
+void pe_set_render_threads(PeEngine* e, uint32_t threads);
 /* true when e plays a hammer piano (its felt and Hammer hardness go through pe_create_morph). Any thread */
 bool pe_hammer_piano(const PeEngine* e);
 /* the engine plays a brass instrument */

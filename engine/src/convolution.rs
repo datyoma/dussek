@@ -221,6 +221,10 @@ impl Convolver {
         self.len + self.ring[0].len()
     }
 
+    pub(crate) fn channels(&self) -> usize {
+        self.ring.len()
+    }
+
     /// Whether `old` is partitioned alike (the base, the stages' blocks, the channels and their
     /// output rings): its input history can go over (`take_history`).
     pub fn same_layout(&self, old: &Convolver) -> bool {

@@ -23,13 +23,13 @@ Map build(PluginKind k)
         for (uint32_t i = 0; i < kReleasedKeys; ++i)
             m.ports.push_back(i);
         // added since: after the released ports, the table's end
-        for (uint32_t i : { kBassHardness, kTrebleKnock, kKnockTone, kBassLevel, kTrebleLevel, kMidHardness, kSilentBelow, kDetail })
+        for (uint32_t i : { kBassHardness, kTrebleKnock, kKnockTone, kBassLevel, kTrebleLevel, kMidHardness, kSilentBelow, kDetail, kRenderThreads })
             m.ports.push_back(i);
     } else {
         // what the brass plays (the controls its instruments show) and its own rows
         m.ports = { kVolume, kDynamics, kVariation, kMicPosition, kMicDistance, kMicSpacing, kMicLX, kMicLY, kMicLZ,
             kMicRX, kMicRY, kMicRZ, kMicLPattern, kMicLYaw, kMicLPitch, kMicRPattern, kMicRYaw, kMicRPitch,
-            kDistanceLevel, kRoom, kConcertPitch, kTemperament, kTemperamentKey };
+            kDistanceLevel, kRoom, kConcertPitch, kTemperament, kTemperamentKey, kRenderThreads };
         for (uint32_t i = kBrassMute; i <= kAirAdded; ++i)
             m.ports.push_back(i);
         std::sort(m.ports.begin(), m.ports.end());

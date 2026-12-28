@@ -13,13 +13,16 @@ use crate::instrument::{Error, Instrument, Radiation};
 use crate::kernel::{self, LANES, Lane};
 use crate::motor::Motor;
 use crate::physics::Tuning;
+use crate::parallel::{Batch, ConvJob, JobConfig, RenderPool, Task, TaskFn, VoiceJob, VoiceOut, WorkerScratch};
 use crate::resample::resample;
-use crate::resonance::{Bank, KeyState};
+use crate::resonance::{Bank, DriveChunkJob, ExcludeScratch, KeyState};
 use crate::telemetry::{self, Frame, KEY_WORDS, KeyFrame, MAX_VOICES, Region, VoiceFrame};
 use crate::voice::{ImpactFilter, Voice};
 
 /// engine block (samples): the latency, and the granularity of mode re-synchronization
 pub const BASE: usize = 64;
+/// Most render threads `Engine::set_render_threads` accepts, including the calling thread.
+pub const MAX_RENDER_THREADS: usize = 8;
 /// larger partitions of the radiation convolution
 const CONV_STAGES: [usize; 1] = [1024];
 const MAX_OVERLAYS: usize = 256;
@@ -450,6 +453,68 @@ impl Mix {
     ];
 }
 
+// Below these counts the serial path is cheaper than dispatching jobs to the render pool.
+const MIN_PARALLEL_VOICES: usize = 2;
+const MIN_PARALLEL_APART_VOICES: usize = 20;
+const MIN_PARALLEL_BANK_CHUNKS: usize = 16;
+const MIN_PARALLEL_END_VOICES: usize = 24;
+
+struct ExcludeJobCtx {
+    bank: *const Bank,
+    out: *const VoiceOut,
+    key: usize,
+    n: usize,
+    scratch: *mut ExcludeScratch,
+}
+
+// SAFETY: all pointed-to state is immutable except the per-worker scratch, indexed by pool
+// slot; the bank is only read and each key's late states live in that worker's scratch.
+unsafe impl Send for ExcludeJobCtx {}
+unsafe impl Sync for ExcludeJobCtx {}
+
+unsafe fn run_exclude_task(ctx: *mut u8, worker: usize) {
+    // SAFETY: the context points to a live ExcludeJobCtx for the duration of the task batch.
+    let job = unsafe { &*(ctx as *const ExcludeJobCtx) };
+    let scratch = unsafe { &mut *job.scratch.add(worker) };
+    let out = unsafe { &*job.out };
+    for t in 0..job.n {
+        scratch.less[t] = -(out.v[t]) as f32;
+    }
+    let bank = unsafe { &*job.bank };
+    bank.exclude_into(job.key, job.n, scratch);
+}
+
+unsafe fn run_drive_task(ctx: *mut u8, _worker: usize) {
+    let job = unsafe { &*(ctx as *const DriveChunkJob) };
+    unsafe { job.run() };
+}
+
+struct VoiceEndJob {
+    voice: *mut Voice,
+    loudest: *mut f64,
+}
+
+// SAFETY: each job points to a distinct Voice and its own loudest slot.
+unsafe impl Send for VoiceEndJob {}
+unsafe impl Sync for VoiceEndJob {}
+
+fn end_voice_block(voice: &mut Voice) {
+    voice.end_block();
+    if !voice.active && voice.own {
+        // the voice has died away: no force of its own left in the bank's drive
+        voice.own = false;
+    }
+}
+
+unsafe fn run_voice_end_task(ctx: *mut u8, _worker: usize) {
+    let job = unsafe { &mut *(ctx as *mut VoiceEndJob) };
+    let voice = unsafe { &mut *job.voice };
+    end_voice_block(voice);
+    unsafe {
+        *job.loudest = if voice.active { voice.loudest() } else { 0.0 };
+    }
+}
+
 pub struct Engine {
     inst: Instrument,
     voices: Vec<Voice>,
@@ -592,6 +657,20 @@ pub struct Engine {
     tele_tap: [[f32; 2]; BASE],
     /// a brass instrument's players: they take the key events and write into the block before the room
     brass: Option<Box<crate::brass::Family>>,
+    /// render threads including the calling thread (1: the serial path; >1: worker pool)
+    render_threads: usize,
+    render_pool: Option<RenderPool>,
+    render_workers: Vec<WorkerScratch>,
+    voice_out: Vec<VoiceOut>,
+    voice_jobs: Vec<VoiceJob>,
+    /// preallocated scratch and tasks for parallel bank excludes/drive chunks and voice end-block
+    bank_exclude_scratch: Vec<ExcludeScratch>,
+    bank_exclude_jobs: Vec<ExcludeJobCtx>,
+    bank_drive_jobs: Vec<DriveChunkJob>,
+    bank_drive_acc: Vec<Vec<Lane>>,
+    tasks: Vec<Task>,
+    voice_end_jobs: Vec<VoiceEndJob>,
+    voice_loudest: Vec<f64>,
 }
 
 type Responses = (Vec<[Vec<Vec<f32>>; 2]>, [Vec<Vec<f32>>; 2]);
@@ -622,6 +701,24 @@ impl RadiationCache {
     }
 }
 
+struct ConvScratch {
+    input: Vec<f32>,
+    out: Vec<Vec<f32>>,
+}
+
+impl ConvScratch {
+    fn new(channels: usize) -> Self {
+        ConvScratch { input: vec![0.0; BASE], out: (0..channels).map(|_| vec![0.0; BASE]).collect() }
+    }
+}
+
+fn fill_conv_input(dst: &mut [f32], x: &[f64], gain: Option<&[f32]>) {
+    match gain {
+        Some(g) => dst.iter_mut().zip(x).zip(g).for_each(|((c, &x), &g)| *c = g * x as f32),
+        None => dst.iter_mut().zip(x).for_each(|(c, &x)| *c = x as f32),
+    }
+}
+
 /// Radiation of one microphone setup.
 struct Radiator {
     /// soundboard per bridge zone and polarization (L/R; one zone, fed by the total, at
@@ -637,6 +734,9 @@ struct Radiator {
     /// feeds stays silent (its convolutions skipped); its input of the block
     diffuse: Option<Convolver>,
     diffuse_buf: Vec<f64>,
+    /// per-convolver input and output buffers for parallel convolution jobs
+    conv_scratch: Vec<ConvScratch>,
+    conv_jobs: Vec<ConvJob>,
     /// the setup the responses were made for (equal setups: equal responses)
     setup: Setup,
     /// fading out: its weight at the handover, and samples left to run (`usize::MAX`: the
@@ -690,6 +790,19 @@ impl Radiator {
             .iter()
             .map(|n| if n_zones > 1 { inst.body().zone_weights(n.note as f64, tuning.spread_keys) } else { (0, 1.0, 0, 0.0) })
             .collect();
+        let mut conv_scratch = Vec::new();
+        for zone in &body {
+            for conv in zone {
+                conv_scratch.push(ConvScratch::new(conv.channels()));
+            }
+        }
+        for conv in &room {
+            conv_scratch.push(ConvScratch::new(conv.channels()));
+        }
+        if let Some(d) = &diffuse {
+            conv_scratch.push(ConvScratch::new(d.channels()));
+        }
+        let n_conv_jobs = conv_scratch.len();
         Radiator {
             body,
             room,
@@ -697,6 +810,8 @@ impl Radiator {
             zone_buf: (0..n_zones).map(|_| [vec![0.0; BASE], vec![0.0; BASE]]).collect(),
             diffuse,
             diffuse_buf: vec![0.0; BASE],
+            conv_scratch,
+            conv_jobs: Vec::with_capacity(n_conv_jobs),
             setup: Self::setup(inst, tuning),
             g0: 1.0,
             left: usize::MAX,
@@ -714,6 +829,8 @@ impl Radiator {
             zone_buf: Vec::new(),
             diffuse: None,
             diffuse_buf: Vec::new(),
+            conv_scratch: Vec::new(),
+            conv_jobs: Vec::new(),
             setup: (None, false, 0.0),
             g0: 0.0,
             left: 0,
@@ -791,6 +908,21 @@ impl Radiator {
         }
     }
 
+    /// One string's combined bridge force (vertical and its extra already summed) into its zones.
+    fn feed_combined(&mut self, key: usize, v: &[f64], h: &[f64], at: usize) {
+        let (za, wa, zb, wb) = self.zone_of[key];
+        for (z, w) in [(za, wa), (zb, wb)] {
+            if w == 0.0 {
+                continue;
+            }
+            let [bv, bh] = &mut self.zone_buf[z];
+            for j in 0..v.len() {
+                bv[at + j] += w * v[j];
+                bh[at + j] += w * h[j];
+            }
+        }
+    }
+
     /// The diffuse part: spread evenly over the zones (`diffuse`, their mean response).
     fn feed_diffuse(&mut self, x: &[f64], at: usize) {
         for (b, &x) in self.diffuse_buf[at..at + x.len()].iter_mut().zip(x) {
@@ -801,11 +933,12 @@ impl Radiator {
     /// Convolve a block: the totals (v, h) or the zones, × the per-sample input gains
     /// (None: 1), added to the body and room outputs.
     #[allow(clippy::too_many_arguments)]
-    fn process(&mut self, v: &[f64], h: &[f64], gain: Option<&[f32]>, conv_in: &mut [f32], body: &mut [Vec<f32>], room: &mut [Vec<f32>], room_on: bool) {
-        let fill = |c: &mut [f32], x: &[f64]| match gain {
-            Some(g) => c.iter_mut().zip(x).zip(g).for_each(|((c, &x), &g)| *c = g * x as f32),
-            None => c.iter_mut().zip(x).for_each(|(c, &x)| *c = x as f32),
-        };
+    fn process(&mut self, v: &[f64], h: &[f64], gain: Option<&[f32]>, conv_in: &mut [f32], body: &mut [Vec<f32>], room: &mut [Vec<f32>], room_on: bool, pool: Option<&RenderPool>) {
+        if let Some(pool) = pool {
+            self.process_parallel(v, h, gain, body, room, room_on, pool);
+            return;
+        }
+        let fill = |c: &mut [f32], x: &[f64]| fill_conv_input(c, x, gain);
         let zoned = self.zoned();
         for pol in 0..2 {
             // the room off: silence in its place (its transforms and products are skipped once its
@@ -835,6 +968,77 @@ impl Radiator {
                 d.process(conv_in, body);
             }
         }
+    }
+
+    /// Run the room/body convolvers as independent jobs on the main thread and worker pool,
+    /// reducing their outputs in the same order as the serial path.
+    #[allow(clippy::too_many_arguments)]
+    fn process_parallel(&mut self, v: &[f64], h: &[f64], gain: Option<&[f32]>, body: &mut [Vec<f32>], room: &mut [Vec<f32>], room_on: bool, pool: &RenderPool) {
+        let zoned = self.zoned();
+        let n_body = self.body.len();
+        let room_base = n_body * 2;
+        let diffuse_slot = room_base + self.room.len();
+        let mut jobs = std::mem::take(&mut self.conv_jobs);
+        jobs.clear();
+        let scratch_base = self.conv_scratch.as_mut_ptr();
+        let body_convs = self.body.as_mut_ptr() as *mut Convolver;
+        let room_convs = self.room.as_mut_ptr();
+        let diffuse_conv = self.diffuse.as_mut().map(|d| d as *mut Convolver).unwrap_or(std::ptr::null_mut());
+        let add_job = |jobs: &mut Vec<ConvJob>, slot: usize, conv: *mut Convolver, x: &[f64], zero: bool, target_room: bool| {
+            // SAFETY: each slot belongs to a distinct convolver scratch; pointers stay valid
+            // until `run_convs` returns (the scratch vector is not resized).
+            unsafe {
+                let sc = &mut *scratch_base.add(slot);
+                for ch in &mut sc.out {
+                    ch.fill(0.0);
+                }
+                if zero {
+                    sc.input.fill(0.0);
+                } else {
+                    fill_conv_input(&mut sc.input, x, gain);
+                }
+                jobs.push(ConvJob {
+                    conv,
+                    input: sc.input.as_ptr(),
+                    out: &mut sc.out as *mut Vec<Vec<f32>>,
+                    target_room,
+                });
+            }
+        };
+        for pol in 0..2 {
+            let x = if pol == 0 { v } else { h };
+            let room_conv = unsafe { room_convs.add(pol) };
+            add_job(&mut jobs, room_base + pol, room_conv, x, !room_on, true);
+            if !zoned {
+                let body_conv = unsafe { body_convs.add(pol) };
+                add_job(&mut jobs, pol, body_conv, x, false, false);
+            }
+        }
+        if zoned {
+            for zone in 0..n_body {
+                for pol in 0..2 {
+                    let x = &self.zone_buf[zone][pol];
+                    let body_conv = unsafe { body_convs.add(zone * 2 + pol) };
+                    add_job(&mut jobs, zone * 2 + pol, body_conv, x, false, false);
+                }
+            }
+            if !diffuse_conv.is_null() {
+                add_job(&mut jobs, diffuse_slot, diffuse_conv, &self.diffuse_buf, false, false);
+            }
+        }
+        pool.run_convs(&jobs);
+        for job in &jobs {
+            // SAFETY: job pointers are valid until `jobs` is restored to the radiator.
+            let out = unsafe { &*job.out };
+            let target = if job.target_room { &mut *room } else { &mut *body };
+            for (dst, src) in target.iter_mut().zip(out.iter()) {
+                for (a, b) in dst.iter_mut().zip(src.iter()) {
+                    *a += *b;
+                }
+            }
+        }
+        jobs.clear();
+        self.conv_jobs = jobs;
     }
 }
 
@@ -1229,6 +1433,18 @@ impl Engine {
             tele_scratch: Vec::with_capacity(inst_voices),
             tele_tap: [[0.0; 2]; BASE],
             brass: crate::brass::Family::new(&inst, sr).map(Box::new),
+            render_threads: 1,
+            render_pool: None,
+            render_workers: Vec::new(),
+            voice_out: Vec::new(),
+            voice_jobs: Vec::new(),
+            bank_exclude_scratch: Vec::new(),
+            bank_exclude_jobs: Vec::new(),
+            bank_drive_jobs: Vec::new(),
+            bank_drive_acc: Vec::new(),
+            tasks: Vec::new(),
+            voice_end_jobs: Vec::new(),
+            voice_loudest: Vec::new(),
             inst,
         };
         e.out_fifo.extend(std::iter::repeat_n([0.0, 0.0], BASE));
@@ -1387,6 +1603,46 @@ impl Engine {
     /// The parts that reach the output (`Mix::ALL` normally; a stem renders one).
     pub fn set_mix(&mut self, mix: Mix) {
         self.mix = mix;
+    }
+
+    /// Render on `threads` threads, the calling thread included, clamped to
+    /// `1..=MAX_RENDER_THREADS`. 1 selects the serial path. Not real-time safe: spawns/joins
+    /// worker threads; call before playing.
+    pub fn set_render_threads(&mut self, threads: usize) {
+        let threads = threads.clamp(1, MAX_RENDER_THREADS);
+        if self.render_threads == threads && (threads == 1 || self.render_pool.is_some()) {
+            return;
+        }
+        self.render_pool = None;
+        self.render_workers.clear();
+        self.voice_out.clear();
+        self.voice_jobs.clear();
+        self.bank_exclude_scratch.clear();
+        self.bank_exclude_jobs.clear();
+        self.bank_drive_jobs.clear();
+        self.bank_drive_acc.clear();
+        self.tasks.clear();
+        self.voice_end_jobs.clear();
+        self.voice_loudest.clear();
+        self.render_threads = threads;
+        if threads > 1 {
+            self.render_workers = (0..threads).map(|_| WorkerScratch::default()).collect();
+            self.voice_out = (0..self.voices.len()).map(|_| VoiceOut::default()).collect();
+            self.voice_jobs = Vec::with_capacity(self.voices.len());
+            self.bank_exclude_scratch = (0..threads).map(|_| self.bank.new_exclude_scratch(BASE)).collect();
+            self.bank_exclude_jobs = Vec::with_capacity(self.voices.len());
+            self.bank_drive_jobs = Vec::with_capacity(threads);
+            self.bank_drive_acc = (0..threads).map(|_| vec![[0.0; LANES]; BASE]).collect();
+            self.tasks = Vec::with_capacity(self.voices.len().max(threads));
+            self.voice_end_jobs = Vec::with_capacity(self.voices.len());
+            self.voice_loudest = vec![0.0; self.voices.len()];
+            self.render_pool = Some(RenderPool::new(threads));
+        }
+    }
+
+    /// Configured render thread count.
+    pub fn render_threads(&self) -> usize {
+        self.render_threads
     }
 
     pub fn set_params(&mut self, p: Params) {
@@ -2087,84 +2343,117 @@ impl Engine {
                 rad.diffuse_buf[fill..fill + n].fill(0.0);
             }
         }
-        for (key, (voice, note)) in self.voices.iter_mut().zip(&self.inst.notes).enumerate() {
-            if !voice.active {
-                continue;
+        let mut parallel = false;
+        if self.render_pool.is_some() && n > 0 {
+            let mut jobs = std::mem::take(&mut self.voice_jobs);
+            jobs.clear();
+            for (key, (voice, note)) in self.voices.iter().zip(&self.inst.notes).enumerate() {
+                if !voice.active {
+                    continue;
+                }
+                let phantom = phantom_all * phantom_share(note.spec.note as f64);
+                let apart = voice.own && self.bank.listens(key);
+                let own_path = voice.buzzing() || phantom > 0.0 || zoned || membrane > 0.0 || apart;
+                jobs.push(VoiceJob { voice: key, own_path, apart, phantom });
             }
-            let phantom = phantom_all * phantom_share(note.spec.note as f64);
-            // ringing along with the others while it sounds: not with itself
-            let apart = voice.own && self.bank.listens(key);
-            if voice.buzzing() || phantom > 0.0 || zoned || membrane > 0.0 || apart {
-                // on its own: damper buzz, phantom partials, a membrane and the bank need this string's bridge force
-                let (av, ah, at, ot, ov, oh, ob) = (
-                    &mut self.own_acc_v[..n],
-                    &mut self.own_acc_h[..n],
-                    &mut self.own_acc_t[..n],
-                    &mut self.own_t[..n],
-                    &mut self.own_v[..n],
-                    &mut self.own_h[..n],
-                    &mut self.own_buzz[..n],
-                );
-                av.fill([0.0; LANES]);
-                ah.fill([0.0; LANES]);
-                ov.fill(0.0);
-                oh.fill(0.0);
-                ob.fill(0.0);
-                if note.tube.is_some() {
-                    at.fill([0.0; LANES]);
-                }
-                voice.render(note, av, ah, at, ov, oh);
-                kernel::lane_sums(av, ov);
-                kernel::lane_sums(ah, oh);
-                if note.tube.is_some() {
-                    ot.fill(0.0);
-                    kernel::lane_sums(at, ot);
-                    for ((o, &t), &g) in ov.iter_mut().zip(ot.iter()).zip(tube_gain) {
-                        *o += if motor { g * t } else { t };
-                    }
-                }
-                voice.grooves(grooves, ov);
-                if voice.buzzing() {
-                    voice.buzz(buzz, ov, ob);
-                }
-                if phantom > 0.0 {
-                    voice.phantom(phantom, ff_force, ov, ob);
-                }
-                if membrane > 0.0 {
-                    voice.membrane(membrane * note.membrane_gain, ov, ob);
-                }
-                for (j, b) in self.blk_v[r.clone()].iter_mut().enumerate() {
-                    *b += ov[j] + ob[j];
-                }
-                if apart {
-                    let less = &mut self.own_less[..n];
-                    for ((l, &v), &b) in less.iter_mut().zip(ov.iter()).zip(ob.iter()) {
-                        *l = -(v + b) as f32;
-                    }
-                    self.bank.exclude(key, less, &mut self.acc_b[..n]);
-                }
-                for (b, &x) in self.blk_h[r.clone()].iter_mut().zip(oh.iter()) {
-                    *b += x;
-                }
-                if zoned && self.mix.strings {
-                    // this string's bridge point: between two zones
-                    for rad in std::iter::once(&mut self.rad).chain(&mut self.fading).filter(|f| f.live() && f.zoned()) {
-                        rad.feed(key, ov, ob, oh, fill);
-                    }
-                }
-            } else {
-                voice.render(note, &mut self.acc_v[..n], &mut self.acc_h[..n], &mut self.acc_t[..n], &mut self.blk_v[r.clone()], &mut self.blk_h[r.clone()]);
-                voice.grooves(grooves, &mut self.blk_v[r.clone()]);
-            }
+            parallel = jobs.len() >= MIN_PARALLEL_VOICES;
+            self.voice_jobs = jobs;
         }
-        kernel::lane_sums(&self.acc_v[..n], &mut self.blk_v[r.clone()]);
-        kernel::lane_sums(&self.acc_h[..n], &mut self.blk_h[r.clone()]);
-        if self.has_tube {
-            let bt = &mut self.blk_t[..n];
-            bt.fill(0.0);
-            kernel::lane_sums(&self.acc_t[..n], bt);
-            for ((b, &t), &g) in self.blk_v[r.clone()].iter_mut().zip(bt.iter()).zip(tube_gain) {
-                *b += if motor { g * t } else { t };
+        if parallel {
+            let mut tube_gain = [0.0; BASE];
+            tube_gain[..n].copy_from_slice(&self.tube_gain[..n]);
+            let cfg = JobConfig {
+                n,
+                zoned,
+                motor,
+                mix_strings: self.mix.strings,
+                grooves,
+                buzz,
+                membrane,
+                ff_force,
+                tube_gain,
+            };
+            self.render_voices_parallel(cfg);
+        } else {
+            for (key, (voice, note)) in self.voices.iter_mut().zip(&self.inst.notes).enumerate() {
+                if !voice.active {
+                    continue;
+                }
+                let phantom = phantom_all * phantom_share(note.spec.note as f64);
+                // ringing along with the others while it sounds: not with itself
+                let apart = voice.own && self.bank.listens(key);
+                if voice.buzzing() || phantom > 0.0 || zoned || membrane > 0.0 || apart {
+                    // on its own: damper buzz, phantom partials, a membrane and the bank need this string's bridge force
+                    let (av, ah, at, ot, ov, oh, ob) = (
+                        &mut self.own_acc_v[..n],
+                        &mut self.own_acc_h[..n],
+                        &mut self.own_acc_t[..n],
+                        &mut self.own_t[..n],
+                        &mut self.own_v[..n],
+                        &mut self.own_h[..n],
+                        &mut self.own_buzz[..n],
+                    );
+                    av.fill([0.0; LANES]);
+                    ah.fill([0.0; LANES]);
+                    ov.fill(0.0);
+                    oh.fill(0.0);
+                    ob.fill(0.0);
+                    if note.tube.is_some() {
+                        at.fill([0.0; LANES]);
+                    }
+                    voice.render(note, av, ah, at, ov, oh);
+                    kernel::lane_sums(av, ov);
+                    kernel::lane_sums(ah, oh);
+                    if note.tube.is_some() {
+                        ot.fill(0.0);
+                        kernel::lane_sums(at, ot);
+                        for ((o, &t), &g) in ov.iter_mut().zip(ot.iter()).zip(tube_gain) {
+                            *o += if motor { g * t } else { t };
+                        }
+                    }
+                    voice.grooves(grooves, ov);
+                    if voice.buzzing() {
+                        voice.buzz(buzz, ov, ob);
+                    }
+                    if phantom > 0.0 {
+                        voice.phantom(phantom, ff_force, ov, ob);
+                    }
+                    if membrane > 0.0 {
+                        voice.membrane(membrane * note.membrane_gain, ov, ob);
+                    }
+                    for (j, b) in self.blk_v[r.clone()].iter_mut().enumerate() {
+                        *b += ov[j] + ob[j];
+                    }
+                    if apart {
+                        let less = &mut self.own_less[..n];
+                        for ((l, &v), &b) in less.iter_mut().zip(ov.iter()).zip(ob.iter()) {
+                            *l = -(v + b) as f32;
+                        }
+                        self.bank.exclude(key, less, &mut self.acc_b[..n]);
+                    }
+                    for (b, &x) in self.blk_h[r.clone()].iter_mut().zip(oh.iter()) {
+                        *b += x;
+                    }
+                    if zoned && self.mix.strings {
+                        // this string's bridge point: between two zones
+                        for rad in std::iter::once(&mut self.rad).chain(&mut self.fading).filter(|f| f.live() && f.zoned()) {
+                            rad.feed(key, ov, ob, oh, fill);
+                        }
+                    }
+                } else {
+                    voice.render(note, &mut self.acc_v[..n], &mut self.acc_h[..n], &mut self.acc_t[..n], &mut self.blk_v[r.clone()], &mut self.blk_h[r.clone()]);
+                    voice.grooves(grooves, &mut self.blk_v[r.clone()]);
+                }
+            }
+            kernel::lane_sums(&self.acc_v[..n], &mut self.blk_v[r.clone()]);
+            kernel::lane_sums(&self.acc_h[..n], &mut self.blk_h[r.clone()]);
+            if self.has_tube {
+                let bt = &mut self.blk_t[..n];
+                bt.fill(0.0);
+                kernel::lane_sums(&self.acc_t[..n], bt);
+                for ((b, &t), &g) in self.blk_v[r.clone()].iter_mut().zip(bt.iter()).zip(tube_gain) {
+                    *b += if motor { g * t } else { t };
+                }
             }
         }
         // rattle: a loose part touching above a threshold of the strings' bridge force
@@ -2189,7 +2478,7 @@ impl Engine {
             self.blk_v[r.clone()].fill(0.0);
             self.blk_h[r.clone()].fill(0.0);
         }
-        self.bank.run(&self.drive[..n], &mut self.acc_b[..n]);
+        self.run_bank(n);
         // sympathetic bank and rattle: diffuse, spread evenly over the zones
         self.diffuse[..n].copy_from_slice(&self.rattle_out[..n]);
         kernel::lane_sums(&self.acc_b[..n], &mut self.diffuse[..n]);
@@ -2236,6 +2525,182 @@ impl Engine {
         }
     }
 
+    /// Run the active-voice jobs through the worker pool and reduce their outputs.
+    fn render_voices_parallel(&mut self, cfg: JobConfig) {
+        let n = cfg.n;
+        let r = self.fill..self.fill + n;
+        let zero = [0.0; LANES];
+        for w in &mut self.render_workers {
+            w.acc_v[..n].fill(zero);
+            w.acc_h[..n].fill(zero);
+            w.acc_t[..n].fill(zero);
+        }
+        let batch = Batch {
+            jobs: self.voice_jobs.as_ptr(),
+            n_jobs: self.voice_jobs.len(),
+            voices: self.voices.as_mut_ptr(),
+            notes: self.inst.notes.as_ptr(),
+            outs: self.voice_out.as_mut_ptr(),
+            scratches: self.render_workers.as_mut_ptr(),
+            cfg,
+        };
+        self.render_pool.as_ref().expect("render pool").run(batch);
+
+        for idx in 0..self.voice_jobs.len() {
+            let job = self.voice_jobs[idx];
+            let out = &self.voice_out[job.voice];
+            for (t, (b, h)) in self.blk_v[r.clone()].iter_mut().zip(&mut self.blk_h[r.clone()]).enumerate() {
+                *b += out.v[t];
+                *h += out.h[t];
+            }
+            if cfg.zoned && cfg.mix_strings {
+                // this string's bridge point: between two zones (combined force already summed)
+                for rad in std::iter::once(&mut self.rad).chain(&mut self.fading).filter(|f| f.live() && f.zoned()) {
+                    rad.feed_combined(job.voice, &out.v[..n], &out.h[..n], self.fill);
+                }
+            }
+        }
+        self.run_apart_excludes(n);
+        for w in 0..self.render_workers.len() {
+            let scratch = &self.render_workers[w];
+            kernel::lane_sums(&scratch.acc_v[..n], &mut self.blk_v[r.clone()]);
+            kernel::lane_sums(&scratch.acc_h[..n], &mut self.blk_h[r.clone()]);
+            if self.has_tube {
+                let bt = &mut self.blk_t[..n];
+                bt.fill(0.0);
+                kernel::lane_sums(&scratch.acc_t[..n], bt);
+                for ((b, &t), &g) in self.blk_v[r.clone()].iter_mut().zip(bt.iter()).zip(cfg.tube_gain[..n].iter()) {
+                    *b += if cfg.motor { g * t } else { t };
+                }
+            }
+        }
+    }
+
+    /// Dispatch preallocated job descriptors as generic tasks on the render pool. `jobs` must
+    /// keep its address until the call returns.
+    fn run_job_tasks<T>(&mut self, jobs: &mut [T], run: TaskFn) {
+        let mut tasks = std::mem::take(&mut self.tasks);
+        tasks.clear();
+        for job in jobs {
+            tasks.push(Task { run, ctx: job as *mut T as *mut u8 });
+        }
+        {
+            let pool = self.render_pool.as_ref().expect("render pool");
+            pool.run_tasks(&tasks);
+        }
+        self.tasks = tasks;
+    }
+
+    /// Run the sympathetic bank exclusions after the voice batch. Uses the same pool when
+    /// there are enough apart voices (`MIN_PARALLEL_APART_VOICES`) and per-worker scratch fits
+    /// the active bank.
+    fn run_apart_excludes(&mut self, n: usize) {
+        let mut apart = 0usize;
+        for job in &self.voice_jobs {
+            if job.apart {
+                apart += 1;
+            }
+        }
+        if apart == 0 {
+            return;
+        }
+        let chunks = self.bank.active_chunks();
+        let parallel = apart >= MIN_PARALLEL_APART_VOICES
+            && chunks > 0
+            && self.render_pool.is_some()
+            && self.bank_exclude_scratch.len() >= self.render_threads
+            && self.bank_exclude_scratch.iter().all(|s| s.supports(chunks));
+        if !parallel {
+            for idx in 0..self.voice_jobs.len() {
+                let job = self.voice_jobs[idx];
+                if !job.apart {
+                    continue;
+                }
+                let out = &self.voice_out[job.voice];
+                let mut less = [0f32; BASE];
+                for t in 0..n {
+                    less[t] = -(out.v[t]) as f32;
+                }
+                self.bank.exclude(job.voice, &less[..n], &mut self.acc_b[..n]);
+            }
+            return;
+        }
+        for s in &mut self.bank_exclude_scratch {
+            s.prepare(n, chunks);
+        }
+        let mut jobs = std::mem::take(&mut self.bank_exclude_jobs);
+        jobs.clear();
+        let bank_ptr: *const Bank = &self.bank;
+        let out_base = self.voice_out.as_ptr();
+        let scratch_base = self.bank_exclude_scratch.as_mut_ptr();
+        for job in &self.voice_jobs {
+            if !job.apart {
+                continue;
+            }
+            jobs.push(ExcludeJobCtx {
+                bank: bank_ptr,
+                out: unsafe { out_base.add(job.voice) },
+                key: job.voice,
+                n,
+                scratch: scratch_base,
+            });
+        }
+        self.run_job_tasks(&mut jobs, run_exclude_task);
+        for s in &self.bank_exclude_scratch {
+            let acc = &s.acc;
+            for t in 0..n {
+                for l in 0..LANES {
+                    self.acc_b[t][l] += acc[t][l];
+                }
+            }
+        }
+        self.bank.merge_exclude_scratch(&self.bank_exclude_scratch);
+        jobs.clear();
+        self.bank_exclude_jobs = jobs;
+    }
+
+    /// Run the sympathetic bank drive. Active resonator chunks are split across the pool;
+    /// each worker writes a private lane accumulator, reduced here.
+    fn run_bank(&mut self, n: usize) {
+        let chunks = self.bank.active_chunks();
+        let ranges = self.render_pool.as_ref().map_or(0, |p| p.threads().min(chunks));
+        let parallel = chunks >= MIN_PARALLEL_BANK_CHUNKS
+            && ranges >= 2
+            && n > 0
+            && self.bank_drive_acc.len() >= ranges
+            && self.bank_drive_jobs.capacity() >= ranges
+            && self.tasks.capacity() >= ranges;
+        if !parallel {
+            self.bank.run(&self.drive[..n], &mut self.acc_b[..n]);
+            return;
+        }
+        let use_fades = self.bank.prepare_drive_parallel(n as f32);
+        for a in self.bank_drive_acc.iter_mut().take(ranges) {
+            a[..n].fill([0.0; LANES]);
+        }
+        let mut jobs = std::mem::take(&mut self.bank_drive_jobs);
+        jobs.clear();
+        let x_ptr = self.drive.as_ptr();
+        for r in 0..ranges {
+            let lo = chunks * r / ranges;
+            let hi = chunks * (r + 1) / ranges;
+            let out = self.bank_drive_acc[r].as_mut_ptr();
+            jobs.push(self.bank.drive_job(lo, hi, x_ptr, n, out, use_fades));
+        }
+        self.run_job_tasks(&mut jobs, run_drive_task);
+        for r in 0..ranges {
+            let a = &self.bank_drive_acc[r];
+            for t in 0..n {
+                for l in 0..LANES {
+                    self.acc_b[t][l] += a[t][l];
+                }
+            }
+        }
+        self.bank.finish_drive_parallel(n, use_fades);
+        jobs.clear();
+        self.bank_drive_jobs = jobs;
+    }
+
     fn end_block(&mut self) {
         // the players' block: their direct sound, the room's feed in the instrument's place
         if let Some(f) = &mut self.brass {
@@ -2254,9 +2719,10 @@ impl Engine {
         if self.fading.iter().any(Radiator::live) {
             let (at, len) = (self.fade_at, self.fade_now);
             let (one_body, one_room) = (&mut self.one_body, &mut self.one_room);
+            let pool = self.render_pool.as_ref();
             // a radiator weighted at its outputs: its own block, then added × the gains
             let mut weighted = |r: &mut Radiator, gains: &[f32], conv_in: &mut [f32], body: &mut [Vec<f32>], room: &mut [Vec<f32>]| {
-                r.process(&self.blk_v, &self.blk_h, None, conv_in, one_body, one_room, room_on);
+                r.process(&self.blk_v, &self.blk_h, None, conv_in, one_body, one_room, room_on, pool);
                 for (acc, one) in body.iter_mut().zip(one_body.iter_mut()).chain(room.iter_mut().zip(one_room.iter_mut())) {
                     for ((a, o), &g) in acc.iter_mut().zip(one.iter_mut()).zip(gains) {
                         *a += g * *o;
@@ -2271,7 +2737,7 @@ impl Engine {
                 if f.out_fade {
                     weighted(f, &self.gain_buf, &mut self.conv_in, &mut self.rad_body, &mut self.rad_room);
                 } else {
-                    f.process(&self.blk_v, &self.blk_h, Some(&self.gain_buf), &mut self.conv_in, &mut self.rad_body, &mut self.rad_room, room_on);
+                    f.process(&self.blk_v, &self.blk_h, Some(&self.gain_buf), &mut self.conv_in, &mut self.rad_body, &mut self.rad_room, room_on, self.render_pool.as_ref());
                 }
                 f.left = f.left.saturating_sub(BASE);
             }
@@ -2281,10 +2747,10 @@ impl Engine {
             if self.fade_out {
                 weighted(&mut self.rad, &self.gain_buf, &mut self.conv_in, &mut self.rad_body, &mut self.rad_room);
             } else {
-                self.rad.process(&self.blk_v, &self.blk_h, Some(&self.gain_buf), &mut self.conv_in, &mut self.rad_body, &mut self.rad_room, room_on);
+                self.rad.process(&self.blk_v, &self.blk_h, Some(&self.gain_buf), &mut self.conv_in, &mut self.rad_body, &mut self.rad_room, room_on, self.render_pool.as_ref());
             }
         } else {
-            self.rad.process(&self.blk_v, &self.blk_h, None, &mut self.conv_in, &mut self.rad_body, &mut self.rad_room, room_on);
+            self.rad.process(&self.blk_v, &self.blk_h, None, &mut self.conv_in, &mut self.rad_body, &mut self.rad_room, room_on, self.render_pool.as_ref());
         }
         if self.params.input > 0.0 {
             self.in_drive[0].fill(0.0);
@@ -2312,18 +2778,43 @@ impl Engine {
         self.rad_room.iter_mut().for_each(|c| c.fill(0.0));
         self.blk_out.iter_mut().for_each(|c| c.fill(0.0));
         self.fill = 0;
-        for j in 0..self.voices.len() {
-            if !self.voices[j].active {
-                continue;
+        let active_voices = self.voices.iter().filter(|v| v.active).count();
+        let parallel_end = self.render_pool.is_some()
+            && active_voices >= MIN_PARALLEL_END_VOICES
+            && self.voice_loudest.len() == self.voices.len()
+            && self.voice_end_jobs.capacity() >= self.voices.len()
+            && self.tasks.capacity() >= self.voices.len().max(self.render_threads);
+        if parallel_end {
+            self.voice_loudest.fill(0.0);
+            let mut jobs = std::mem::take(&mut self.voice_end_jobs);
+            jobs.clear();
+            let loud = &mut self.voice_loudest;
+            for (j, v) in self.voices.iter_mut().enumerate() {
+                if v.active {
+                    jobs.push(VoiceEndJob { voice: v as *mut Voice, loudest: &mut loud[j] as *mut f64 });
+                }
             }
-            self.voices[j].end_block();
-            if !self.voices[j].active && self.voices[j].own {
-                // the voice has died away: no force of its own left in the bank's drive
-                self.voices[j].own = false;
+            self.run_job_tasks(&mut jobs, run_voice_end_task);
+            jobs.clear();
+            self.voice_end_jobs = jobs;
+        } else {
+            for j in 0..self.voices.len() {
+                if !self.voices[j].active {
+                    continue;
+                }
+                end_voice_block(&mut self.voices[j]);
             }
         }
         // what the loudest partial sounding masks, for the next block (nothing at full detail)
-        let masked = if self.mask > 0.0 { self.mask * self.voices.iter().filter(|v| v.active).fold(0.0f64, |a, v| a.max(v.loudest())) } else { 0.0 };
+        let masked = if self.mask > 0.0 {
+            self.mask * if parallel_end {
+                self.voice_loudest.iter().cloned().fold(0.0f64, f64::max)
+            } else {
+                self.voices.iter().filter(|v| v.active).fold(0.0f64, |a, v| a.max(v.loudest()))
+            }
+        } else {
+            0.0
+        };
         if masked != self.masked {
             self.masked = masked;
             self.voices.iter_mut().for_each(|v| v.set_masked(masked));
@@ -2382,7 +2873,7 @@ impl Engine {
 /// Flush denormals to zero while processing (restored on drop): decaying states and
 /// response tails never hit the slow subnormal path, and the result does not depend on
 /// whether the host has already set the mode (DPF does, a plain render does not).
-struct FlushDenormals {
+pub(crate) struct FlushDenormals {
     #[cfg(target_arch = "x86_64")]
     saved: u32,
     #[cfg(target_arch = "aarch64")]
@@ -2391,7 +2882,7 @@ struct FlushDenormals {
 
 impl FlushDenormals {
     #[cfg(target_arch = "x86_64")]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut saved: u32 = 0;
         // SAFETY: reads and writes only the SSE control/status register; FTZ (bit 15) and
         // DAZ (bit 6) change results only for subnormal values
@@ -2404,7 +2895,7 @@ impl FlushDenormals {
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let saved: u64;
         // SAFETY: reads and writes only FPCR; FZ (bit 24) flushes subnormals to zero
         unsafe {
@@ -2415,7 +2906,7 @@ impl FlushDenormals {
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         FlushDenormals {}
     }
 }
