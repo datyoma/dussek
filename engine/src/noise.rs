@@ -97,6 +97,10 @@ impl HighPass {
     pub fn reset(&mut self) {
         self.z = [0.0; 2];
     }
+
+    pub fn is_zero(&self) -> bool {
+        self.z == [0.0; 2]
+    }
 }
 
 /// np.sinc

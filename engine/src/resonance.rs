@@ -742,6 +742,16 @@ impl Bank {
     pub fn running(&self) -> usize {
         self.n
     }
+
+    /// True when no resonator has a non-zero state and no drive is fading in or out.
+    pub fn is_silent(&self) -> bool {
+        if !self.ramp.is_empty() || self.late {
+            return false;
+        }
+        let c = self.n.div_ceil(LANES);
+        self.sr[..c].iter().all(|lane| lane.iter().all(|&x| x == 0.0))
+            && self.si[..c].iter().all(|lane| lane.iter().all(|&x| x == 0.0))
+    }
 }
 
 #[cfg(test)]

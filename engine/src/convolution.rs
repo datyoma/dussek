@@ -179,6 +179,9 @@ pub struct Convolver {
     pos: usize,
     /// response length (samples)
     len: usize,
+    /// consecutive all-zero input blocks; `silent_after` of them clear the response
+    quiet_blocks: usize,
+    silent_after: usize,
 }
 
 impl Convolver {
@@ -197,7 +200,16 @@ impl Convolver {
         }
         let ring_len = (2 * blocks.last().copied().unwrap_or(base)).next_power_of_two();
         debug_assert!(ring_len % base == 0, "the output ring holds whole base blocks");
-        Convolver { base, stages, ring: vec![vec![0.0; ring_len]; irs.len()], pos: 0, len }
+        let silent_after = (len + ring_len).div_ceil(base) + 2;
+        Convolver {
+            base,
+            stages,
+            ring: vec![vec![0.0; ring_len]; irs.len()],
+            pos: 0,
+            len,
+            quiet_blocks: silent_after,
+            silent_after,
+        }
     }
 
     /// Samples the output rings after the last input (response length plus the latest stage).
@@ -215,6 +227,13 @@ impl Convolver {
             s.spec.fill(zero);
         }
         self.ring.iter_mut().for_each(|r| r.fill(0.0));
+        self.quiet_blocks = self.silent_after;
+    }
+
+    /// True once enough all-zero input blocks have passed for the output and
+    /// every input/output buffer to be zero.
+    pub fn is_silent(&self) -> bool {
+        self.quiet_blocks >= self.silent_after
     }
 
     pub fn tail(&self) -> usize {
@@ -267,12 +286,18 @@ impl Convolver {
             r.copy_from_slice(ro);
         }
         self.pos = old.pos;
+        self.quiet_blocks = 0;
     }
 
     /// Push one base block of input; add the output block (the convolution of everything
     /// up to and including this input) to `out[channel]`.
     pub fn process(&mut self, input: &[f32], out: &mut [Vec<f32>]) {
         debug_assert_eq!(input.len(), self.base);
+        if input.iter().all(|&x| x == 0.0) {
+            self.quiet_blocks = self.quiet_blocks.saturating_add(1);
+        } else {
+            self.quiet_blocks = 0;
+        }
         for st in &mut self.stages {
             st.push(input, self.base, &mut self.ring, self.pos);
         }

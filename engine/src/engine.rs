@@ -893,6 +893,13 @@ impl Radiator {
         self.body.iter().flatten().chain(&self.room).chain(&self.diffuse).map(Convolver::tail).max().unwrap_or(0)
     }
 
+    /// All responses have settled to exact zero.
+    fn is_silent(&self) -> bool {
+        self.body.iter().flatten().all(Convolver::is_silent)
+            && self.room.iter().all(Convolver::is_silent)
+            && self.diffuse.as_ref().is_none_or(Convolver::is_silent)
+    }
+
     /// One string's bridge forces into its zones (vertical v + extra, horizontal h).
     fn feed(&mut self, key: usize, v: &[f64], extra: &[f64], h: &[f64], at: usize) {
         let (za, wa, zb, wb) = self.zone_of[key];
@@ -2829,11 +2836,46 @@ impl Engine {
         self.process_input(&[], left, right);
     }
 
+    /// True when every sound source, response tail and delayed output is zero and
+    /// the next whole blocks can be skipped (time still advances).
+    fn can_sleep(&self) -> bool {
+        if self.fill != 0
+            || self.brass.is_some()
+            || self.has_motor
+            || self.has_tube
+            || self.has_bend
+            || self.has_tangent
+            || self.silence_left != 0
+            || !self.overlays.is_empty()
+            || !self.queue.is_empty()
+            || self.telemetry.as_ref().is_some_and(|t| t.region.enabled())
+            || self.voices.iter().any(|v| v.active)
+            || !self.bank.is_silent()
+            || !self.rad.is_silent()
+            || self.fading.iter().any(Radiator::live)
+            || (self.params.input > 0.0 && !self.in_conv.is_silent())
+            || !self.rattle_hp.is_zero()
+            || self.rattle_out.iter().any(|&x| x != 0.0)
+            || self.out_fifo.len() != BASE
+            || self.out_fifo.iter().any(|&[l, r]| l != 0.0 || r != 0.0)
+        {
+            return false;
+        }
+        self.damper_pos.iter().zip(&self.engage_target).all(|(&pos, &target)| pos >= target)
+            && self.engage.iter().all(|&e| e >= 0.0)
+    }
+
     /// `process` with an audio input (mono, as long as the output; shorter: silence after it)
     /// exciting the strings through the sympathetic bank at `Params::input`.
     pub fn process_input(&mut self, input: &[f32], left: &mut [f32], right: &mut [f32]) {
         let _ftz = FlushDenormals::new();
         let len = left.len().min(right.len());
+        if len > 0 && len % BASE == 0 && input.is_empty() && self.can_sleep() {
+            left[..len].fill(0.0);
+            right[..len].fill(0.0);
+            self.now += len as u64;
+            return;
+        }
         let (mut done, mut emitted) = (0, 0);
         while done < len {
             while let Some(&(at, ev)) = self.queue.front()
@@ -3042,4 +3084,27 @@ fn interp(x: f64, pts: &[[f64; 2]]) -> f64 {
         }
     }
     pts[pts.len() - 1][1]
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn idle_engine_sleeps_and_wakes_on_a_note() {
+        let Ok(inst) = Instrument::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../instruments/grand_a")) else { return };
+        let speed = inst.velocity_speed[2];
+        let mut e = Engine::new(inst, 48000.0).unwrap();
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        for _ in 0..4 {
+            e.process(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|&x| x == 0.0), "silence before any note");
+        }
+        assert!(e.can_sleep(), "idle engine should be sleepable");
+        let now = e.now;
+        e.queue(now, Event::NoteOn { key: 60, speed });
+        e.process(&mut l, &mut r);
+        assert!(!e.can_sleep(), "a sounding note wakes the engine");
+        assert!(l.iter().chain(&r).any(|&x| x != 0.0), "the note sounds");
+    }
 }

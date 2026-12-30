@@ -352,6 +352,9 @@ impl Drop for RenderPool {
         }
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.generation.fetch_add(1, Ordering::Release);
+        for thread in &self.threads {
+            thread.unpark();
+        }
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
@@ -394,7 +397,7 @@ fn worker_loop(id: usize, cpu: Option<usize>, shared: Arc<Shared>) {
                 spins = spins.saturating_add(1);
                 continue;
             }
-            thread::park_timeout(Duration::from_millis(1));
+            thread::park();
         };
         let _ = generation;
         if shared.stop.load(Ordering::Relaxed) {
