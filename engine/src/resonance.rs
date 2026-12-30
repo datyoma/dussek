@@ -749,8 +749,8 @@ impl Bank {
             return false;
         }
         let c = self.n.div_ceil(LANES);
-        self.sr[..c].iter().all(|lane| lane.iter().all(|&x| x == 0.0))
-            && self.si[..c].iter().all(|lane| lane.iter().all(|&x| x == 0.0))
+        self.sr[..c].iter().all(|lane| lane.iter().all(|&x| x.abs() <= SILENT))
+            && self.si[..c].iter().all(|lane| lane.iter().all(|&x| x.abs() <= SILENT))
     }
 }
 

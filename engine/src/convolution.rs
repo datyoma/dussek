@@ -131,7 +131,8 @@ impl Stage {
         self.ahead(p);
         // the transform's input: the previous block and this one; silent (exact zeros, a bridge zone no
         // string feeds): no transform, its products skipped
-        let quiet = self.time.iter().all(|&x| x == 0.0);
+        const QUIET: f32 = 1e-12;
+        let quiet = self.time.iter().all(|&x| x.abs() <= QUIET);
         self.out.copy_from_slice(&self.time);
         self.time.copy_within(b.., 0);
         self.head = (self.head + p - 1) % p;
@@ -230,8 +231,8 @@ impl Convolver {
         self.quiet_blocks = self.silent_after;
     }
 
-    /// True once enough all-zero input blocks have passed for the output and
-    /// every input/output buffer to be zero.
+    /// True once enough all-silent (<= 1e-12) input blocks have passed for the
+    /// output and every input/output buffer to be zero.
     pub fn is_silent(&self) -> bool {
         self.quiet_blocks >= self.silent_after
     }
@@ -293,7 +294,8 @@ impl Convolver {
     /// up to and including this input) to `out[channel]`.
     pub fn process(&mut self, input: &[f32], out: &mut [Vec<f32>]) {
         debug_assert_eq!(input.len(), self.base);
-        if input.iter().all(|&x| x == 0.0) {
+        const QUIET: f32 = 1e-12;
+        if input.iter().all(|&x| x.abs() <= QUIET) {
             self.quiet_blocks = self.quiet_blocks.saturating_add(1);
         } else {
             self.quiet_blocks = 0;

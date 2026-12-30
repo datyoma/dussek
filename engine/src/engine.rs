@@ -2836,8 +2836,9 @@ impl Engine {
         self.process_input(&[], left, right);
     }
 
-    /// True when every sound source, response tail and delayed output is zero and
-    /// the next whole blocks can be skipped (time still advances).
+    /// True when every sound source, response tail and delayed output is silent
+    /// (below the bank/convolver silence thresholds) and the next whole blocks can
+    /// be skipped (time still advances).
     fn can_sleep(&self) -> bool {
         if self.fill != 0
             || self.brass.is_some()
@@ -3106,5 +3107,38 @@ mod idle_tests {
         e.process(&mut l, &mut r);
         assert!(!e.can_sleep(), "a sounding note wakes the engine");
         assert!(l.iter().chain(&r).any(|&x| x != 0.0), "the note sounds");
+    }
+
+    #[test]
+    fn detail25_tail_falls_asleep_after_becoming_inaudible() {
+        let Ok(inst) = Instrument::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../instruments/grand_a")) else { return };
+        let speed = inst.velocity_speed[2];
+        let mut e = Engine::new(inst, 48000.0).unwrap();
+        e.set_params(Params { detail: 0.25, ..e.params() });
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        for _ in 0..4 {
+            e.process(&mut l, &mut r);
+        }
+        assert!(e.can_sleep(), "initial silence is sleepable at detail 25%");
+        let now = e.now;
+        e.queue(now, Event::NoteOn { key: 60, speed });
+        e.queue(now + 48000 * 3 / 10, Event::KeyUp { key: 60 });
+        let mut slept = false;
+        for sec in 1..=20 {
+            for _ in 0..(48000 / 256) {
+                e.process(&mut l, &mut r);
+            }
+            if e.can_sleep() {
+                eprintln!("detail 25 tail slept after {sec}s");
+                slept = true;
+                break;
+            }
+        }
+        assert!(slept, "detail 25% tails should settle below the silence threshold");
+        let now = e.now;
+        e.queue(now, Event::NoteOn { key: 62, speed });
+        e.process(&mut l, &mut r);
+        assert!(!e.can_sleep(), "a new note wakes the sleeping engine");
+        assert!(l.iter().chain(&r).any(|&x| x != 0.0), "the waking note sounds");
     }
 }
