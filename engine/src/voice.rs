@@ -1469,8 +1469,24 @@ impl Voice {
     /// the string's own response; whether it does depends on the whole coupled system.
     /// A felt at least as soft as fitted is as stable as the fitted one; a stiffer one
     /// (hardness above 1, wear) is run on the scratch contact and backed off until it holds.
+    ///
+    /// The explicit step's stability bound (`contact_ratio`) is already computed for
+    /// `Contact::start`; while the chosen sub-step count is not clamped, that bound puts
+    /// the step at most `CONTACT_RATIO_MAX` (0.5), so the first probe is guaranteed to
+    /// hold. See `docs/contact-stability.md` for the derivation and validation.
     fn stable_hardness(&mut self, note: &Note, speed: f64, hardness: f64, dp: f64) -> f64 {
         if hardness <= 1.0 && dp <= 0.0 {
+            return hardness;
+        }
+        let scaled = hardness * 5e-4f64.powf(-dp);
+        let p = note.felt_p + dp;
+        let ratio = contact_ratio(note, self.kn, speed, scaled, p, self.dt);
+        // With ceil(ratio / CONTACT_RATIO_MAX) substeps capped at MAX_SUBSTEPS, this
+        // covers exactly the unclamped region: ratio / substeps <= CONTACT_RATIO_MAX.
+        if p > 1.0
+            && ratio.is_finite()
+            && ratio <= CONTACT_RATIO_MAX * MAX_SUBSTEPS as f64
+        {
             return hardness;
         }
         let mut h = hardness;
@@ -2396,3 +2412,78 @@ mod tests {
         assert_eq!(a, b);
     }
 }
+
+#[cfg(test)]
+mod probe_shortcut_tests {
+    use super::*;
+
+    /// The pre-shortcut `stable_hardness` loop, used as the reference.
+    fn reference_stable_hardness(
+        v: &mut Voice,
+        note: &Note,
+        speed: f64,
+        hardness: f64,
+        dp: f64,
+    ) -> f64 {
+        if hardness <= 1.0 && dp <= 0.0 {
+            return hardness;
+        }
+        let mut h = hardness;
+        for _ in 0..BACKOFF_TRIES {
+            if v.contact_holds(note, speed, h, dp) {
+                break;
+            }
+            h *= STIFFNESS_BACKOFF;
+        }
+        h
+    }
+
+    #[test]
+    fn probe_shortcut_matches_full_probe() {
+        let Ok(inst) = crate::Instrument::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../instruments/grand_a")) else { return };
+        let sr = 33075.0;
+        let keys = [21u8, 36, 48, 60, 72, 84, 96, 108];
+        let speeds = [0.5, 2.0, 6.0, 10.0];
+        let dbs = [0.2, 6.0, 12.0, 24.0, 48.0];
+        let dps = [0.0, 0.6];
+        let mut checked = 0usize;
+        for key in keys {
+            let Some(note) = inst.notes.iter().find(|n| n.note == key) else { continue };
+            let mut v = Voice::new(note, sr, inst.reference_sr, inst.contact_max_s, inst.contact_separation_s, 64);
+            for &speed in &speeds {
+                for &db in &dbs {
+                    let hardness = 10f64.powf(db / 20.0);
+                    for &dp in &dps {
+                        let got = v.stable_hardness(note, speed, hardness, dp);
+                        let want = reference_stable_hardness(&mut v, note, speed, hardness, dp);
+                        assert_eq!(got, want, "key {key} speed {speed} db {db} dp {dp}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn probe_shortcut_keeps_fallback_above_substep_cap() {
+        let Ok(inst) = crate::Instrument::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../instruments/grand_a")) else { return };
+        let Some(note) = inst.notes.iter().find(|n| n.note == 96) else { return };
+        let sr = 33075.0;
+        let speed = 8.0;
+        let hardness = 10f64.powf(84.0 / 20.0);
+        let scaled = hardness * 5e-4f64.powf(0.0);
+        let lim = 2.0 * std::f64::consts::PI * 0.45 * sr;
+        let kn = (0..note.k).take_while(|&j| (0..note.s).all(|i| note.w[i * note.k + j] < lim)).count();
+        let ratio = contact_ratio(note, kn, speed, scaled, note.felt_p, 1.0 / sr);
+        assert!(
+            ratio > CONTACT_RATIO_MAX * MAX_SUBSTEPS as f64,
+            "test case should reach the fallback guard (ratio {ratio})"
+        );
+        let mut v = Voice::new(note, sr, inst.reference_sr, inst.contact_max_s, inst.contact_separation_s, 64);
+        let got = v.stable_hardness(note, speed, hardness, 0.0);
+        let want = reference_stable_hardness(&mut v, note, speed, hardness, 0.0);
+        assert_eq!(got, want);
+    }
+}
+
