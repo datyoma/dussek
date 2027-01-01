@@ -10,16 +10,43 @@ break is allowed but listed under "Breaking" (`docs/compatibility.md`).
 - Detail (the Extras tab, under CPU load): less CPU for a slower device. Full, the default, sounds as
   before; Light, down to 50 %, leaves out the quietest partials and those louder notes cover, with hardly a
   difference to measure below 6 kHz; Simple, below, is audibly plainer. Dense playing takes a Raspberry Pi 4 33 % less at 50 %
-  and 58 % less at 0 %. Presets and Reset leave it alone; `render --param` takes it as `detail` (0 … 1).
+  and 58 % less at 0 %. Presets and Reset leave it alone;
+  under 100 % the bottom bar shows it. `render --param` takes it as `detail` (0 … 1).
   Suggested by [@datyoma](https://github.com/datyoma).
+- A download for Linux on 64-bit ARM, such as a Raspberry Pi: `dussek-<version>-linux-arm64.tar.gz`.
+- A project keeps the plugin window's size (VST3 and CLAP).
+- The window works with a keyboard alone, and every control has a name and a value for screen readers (tried on Linux and,
+  with NVDA, on Windows; with VoiceOver on macOS only in part).
+- The portable archive's plugins find the instruments beside them: unpack its folder where your host looks for plugins, and
+  nothing needs copying.
 
 ### Changed
 
+- The window is drawn anew: the same tabs, controls and drawings with more room, in another typeface, 1024 × 700 when it opens
+  (900 × 624 before). On Linux it needs OpenGL, as before; without it the plugin still plays.
+- The keyboard strip's keys keep their shape at every window size, and have depth: fronts, shadows, and a held key
+  goes down. `midi2wav --video` draws the same keys. Keys beyond the recorded ones are a little dimmer instead of amber.
+- The plugins and the standalones are built on our own code instead of the framework's; projects open as before.
+  In CLAP a control moved in the window reaches the host, and its session, also while the host is not processing
+  audio, and one moved by a MIDI controller shows in the host and in the window.
+  In VST3 the Analysis and Visualization panels work in every host, automation follows its curve within an audio block, and
+  automation written for the host's hidden "Current Program" parameter is gone.
+  A second standalone started beside the first links itself to the speakers too, and a standalone that finds no audio says why.
+- Smaller peaks of CPU load when chords are struck: the slowest moments take up to half as long. The sound is the
+  same. Contributed by [@datyoma](https://github.com/datyoma).
 - Less CPU load while dampers fall and at half pedal, most on slow machines (a Raspberry Pi). The
   sound is the same.
 - On ARM ringing strings are computed one group at a time again, as before 0.6.0: taking two together,
   a gain on a PC's processor, should cost a Raspberry Pi 3 time (estimated; a Pi 4 shows no difference).
   Reported by [@datyoma](https://github.com/datyoma).
+
+### Fixed
+
+- A host that resets the plugin, as some do before a render, gets silence at once, and the first note after it plays in full.
+- Presets whose names differ only in accented letters or signs no longer replace each other (Café, Cafü).
+- A host no longer waits up to ten seconds to close Dussek right after a change to the hammers' felt (Hammer hardness).
+- In the standalones a bank select on channel 1 (controller 0, which many keyboards send with a program change) moved the first
+  control: it muted Weidinger, and turned a harpsichord's 8' stop off in Dussek.
 
 ## 0.6.0 — 2026-12-26
 

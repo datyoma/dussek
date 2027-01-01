@@ -1,5 +1,5 @@
-# Plugin wrapper: DPF (C++) around the Rust engine (engine/, static library, C ABI).
-#   just plugin   (fetches DPF at its pinned commit, configures plugin/build, builds)
+# The plugins and standalones (C++) around the Rust engine (engine/, static library, C ABI).
+#   just plugin   (fetches the submodules at their pinned commits, configures plugin/build, builds)
 cmake_minimum_required(VERSION 3.22)
 # macOS: the oldest release the builds run on (libc++'s std::to_chars for floats: 13.3)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "13.3" CACHE STRING "the oldest macOS the builds run on")
@@ -9,8 +9,8 @@ set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "the chips the macOS bui
 # the plugin's version: the hosts' (getVersion) and the About tab's
 project(dussek-plugin VERSION 0.6.0 LANGUAGES C CXX)
 
-# the OpenGL UI needs X11 and OpenGL; -DPE_UI=OFF builds the DSP alone (headless servers, LV2 hosts without UI support)
-option(PE_UI "Build the OpenGL UI" ON)
+# the window needs X11 and OpenGL; -DPE_UI=OFF builds the DSP alone (headless servers, LV2 hosts without UI support)
+option(PE_UI "Build the window" ON)
 
 set(CMAKE_CXX_STANDARD 17)
 # MinGW: its C and C++ runtimes linked in (libstdc++, libgcc, winpthread), so the builds run on a
@@ -20,14 +20,20 @@ if(MINGW)
 endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/dpf/CMakeLists.txt)
-  message(FATAL_ERROR "DPF missing: run `just dpf`")
-endif()
-add_subdirectory(dpf)
+include(cmake/PatchedCopy.cmake)
 
-# the engine, built by cargo
+# the engine, built by cargo. With a UI, the window's crate (window/) with the engine in it: two Rust libraries
+# cannot go into one file
 find_program(CARGO cargo REQUIRED)
-set(ENGINE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../engine)
+if(PE_UI)
+  pe_patched_copy(baseview ${CMAKE_CURRENT_SOURCE_DIR}/third_party/baseview ${CMAKE_CURRENT_SOURCE_DIR}/window/baseview
+    src Cargo.toml LICENSE-MIT LICENSE-APACHE) # beside the crate, whose Cargo.toml names it; every build folder's
+  set(ENGINE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/window)
+  set(ENGINE_NAME dussek_window)
+else()
+  set(ENGINE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../engine)
+  set(ENGINE_NAME dussek)
+endif()
 if(APPLE AND CMAKE_OSX_ARCHITECTURES)
   # macOS: the engine once per chip (rustup target add aarch64-apple-darwin x86_64-apple-darwin), then one
   # library with both (lipo)
@@ -44,9 +50,9 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
     list(APPEND _engine_builds
       COMMAND ${CMAKE_COMMAND} -E env MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
               ${CARGO} build --release --lib --target ${_triple} --manifest-path ${ENGINE_DIR}/Cargo.toml)
-    list(APPEND _engine_libs ${ENGINE_DIR}/target/${_triple}/release/libdussek.a)
+    list(APPEND _engine_libs ${ENGINE_DIR}/target/${_triple}/release/lib${ENGINE_NAME}.a)
   endforeach()
-  set(ENGINE_LIB ${CMAKE_CURRENT_BINARY_DIR}/engine/libdussek.a)
+  set(ENGINE_LIB ${CMAKE_CURRENT_BINARY_DIR}/engine/lib${ENGINE_NAME}.a)
   add_custom_target(engine_cargo
     ${_engine_builds}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/engine
@@ -64,7 +70,7 @@ else()
     set(_engine_target_dir ${ENGINE_DIR}/target/release)
     set(_engine_cargo_target)
   endif()
-  set(ENGINE_LIB ${_engine_target_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}dussek${CMAKE_STATIC_LIBRARY_SUFFIX})
+  set(ENGINE_LIB ${_engine_target_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}${ENGINE_NAME}${CMAKE_STATIC_LIBRARY_SUFFIX})
   add_custom_target(engine_cargo
     COMMAND ${CMAKE_COMMAND} -E env MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
             ${CARGO} build --release --lib ${_engine_cargo_target} --manifest-path ${ENGINE_DIR}/Cargo.toml
@@ -78,99 +84,51 @@ if(WIN32)
   # what Rust's standard library links on Windows (cargo rustc -- --print native-static-libs)
   set_property(TARGET engine PROPERTY INTERFACE_LINK_LIBRARIES
     kernel32 advapi32 ntdll userenv ws2_32 bcrypt dbghelp synchronization)
+elseif(APPLE AND PE_UI)
+  # the window's crates name these, but a static library does not carry them to the linker
+  set_property(TARGET engine PROPERTY INTERFACE_LINK_LIBRARIES
+    "-framework AppKit" "-framework Foundation" "-framework CoreFoundation" "-framework CoreGraphics"
+    "-framework Carbon" "-framework OpenGL" "-framework QuartzCore" "-framework UniformTypeIdentifiers" objc)
 endif()
 add_dependencies(engine engine_cargo)
 find_package(Threads REQUIRED)
 find_library(RT_LIB rt)
 
 # the two plugins, from the same sources: Dussek (the keyboard instruments) and Weidinger (the brass);
-# each its own DistrhoPluginInfo.h (src/plugins/<name>/: the name, the IDs, PE_PLUGIN_KIND)
+# each its own PluginInfo.h (src/plugins/<name>/: the name, the IDs, PE_PLUGIN_KIND)
 set(PE_PLUGINS dussek weidinger)
-# macOS adds an AudioUnit (AUv2: Logic Pro and GarageBand load nothing else)
-set(PE_TARGETS lv2 vst3 clap jack)
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/clap/include/clap/clap.h
+    OR NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lv2/include/lv2/core/lv2.h)
+  message(FATAL_ERROR "the CLAP or the LV2 headers are missing: run `just submodules`")
+endif()
+# what every part of a plugin is compiled with
+add_library(pe_flags INTERFACE)
+if(WIN32)
+  target_compile_definitions(pe_flags INTERFACE NOMINMAX)
+endif()
+if(MINGW)
+  target_compile_options(pe_flags INTERFACE -mstackrealign)
+endif()
+if(CMAKE_COMPILER_IS_GNUCXX)
+  target_compile_options(pe_flags INTERFACE -fno-gnu-unique) # a host can unload the file
+endif()
+# what nobody calls stays out: the Rust library brings much that is not
 if(APPLE)
-  list(APPEND PE_TARGETS au)
+  target_link_options(pe_flags INTERFACE "LINKER:-dead_strip")
+else()
+  target_link_options(pe_flags INTERFACE "LINKER:--no-undefined" "LINKER:--gc-sections")
 endif()
-set(PE_UI_ARGS)
-if(PE_UI)
-  set(PE_UI_ARGS
-    UI_TYPE opengl
-    FILES_UI src/ui/PianoUI.cpp src/ui/Widgets.cpp src/ui/Panel.cpp src/ui/DiagView.cpp src/ui/DiagPanel.cpp src/ui/VizPanel.cpp src/ui/MicView.cpp)
-endif()
-foreach(p ${PE_PLUGINS})
-  dpf_add_plugin(${p}
-    TARGETS ${PE_TARGETS}
-    USE_FILE_BROWSER
-    ${PE_UI_ARGS}
-    FILES_DSP src/PianoPlugin.cpp)
-  target_include_directories(${p} PUBLIC src src/plugins/${p})
-  target_link_libraries(${p} PUBLIC Threads::Threads ${CMAKE_DL_LIBS} m)
-  # the standalone's `render` command (midi2wav's code through pe_cli), before DPF's main, and
-  # StandaloneMain.cpp so Windows standalone builds include WASAPI, ASIO, and DirectSound with
-  # runtime audio engine and device selection.
-  get_target_property(_jack_sources ${p}-jack SOURCES)
-  list(FILTER _jack_sources EXCLUDE REGEX "DistrhoPluginMain\\.cpp$")
-  list(APPEND _jack_sources
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/StandaloneMain.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/StandaloneCli.cpp")
-  set_target_properties(${p}-jack PROPERTIES SOURCES "${_jack_sources}")
-  target_include_directories(${p}-jack PRIVATE
-    src/asio
-    ${CMAKE_CURRENT_SOURCE_DIR}/dpf/distrho/src/jackbridge)
-  if(WIN32)
-    target_link_libraries(${p}-jack PRIVATE dsound ole32 advapi32 uuid)
-  endif()
-endforeach()
 
-if(PE_UI)
-# each plugin its own DGL, under its own namespace: DPF builds one for every plugin of a build, and its
-# Objective-C classes (pugl's window and views, named after DGL_NAMESPACE) are global to a process, so a
-# macOS host with Dussek and Weidinger loaded had two of each and used one plugin's for both. The copy takes
-# dgl-opengl's sources and settings; Weidinger's UI links it in dgl-opengl's place.
-get_target_property(_dgl_sources dgl-opengl SOURCES)
-add_library(dgl-opengl-weidinger STATIC ${_dgl_sources})
-foreach(prop COMPILE_DEFINITIONS COMPILE_OPTIONS COMPILE_FEATURES INCLUDE_DIRECTORIES LINK_LIBRARIES
-             INTERFACE_COMPILE_DEFINITIONS INTERFACE_COMPILE_OPTIONS INTERFACE_INCLUDE_DIRECTORIES
-             INTERFACE_LINK_LIBRARIES INTERFACE_LINK_OPTIONS POSITION_INDEPENDENT_CODE
-             C_VISIBILITY_PRESET CXX_VISIBILITY_PRESET VISIBILITY_INLINES_HIDDEN)
-  get_target_property(_v dgl-opengl ${prop})
-  if(NOT _v STREQUAL "_v-NOTFOUND")
-    set_property(TARGET dgl-opengl-weidinger PROPERTY ${prop} "${_v}")
-  endif()
-endforeach()
-target_compile_definitions(dgl-opengl PUBLIC DGL_NAMESPACE=DussekDGL)
-target_compile_definitions(dgl-opengl-weidinger PUBLIC DGL_NAMESPACE=WeidingerDGL)
-foreach(prop LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
-  get_target_property(_v weidinger-ui ${prop})
-  list(TRANSFORM _v REPLACE "^dgl-opengl$" "dgl-opengl-weidinger")
-  list(TRANSFORM _v REPLACE "^\\$<LINK_ONLY:dgl-opengl>$" "$<LINK_ONLY:dgl-opengl-weidinger>")
-  set_property(TARGET weidinger-ui PROPERTY ${prop} "${_v}")
-endforeach()
-
-# the standalones' window icon, each plugin's (in a host the window is the host's): on X11 DPF sets _NET_WM_ICON
-# from the array PianoUI.cpp defines (src/ui/WindowIcon-<name>.inc, from packaging/icon/render.sh; the size its
-# length, the same for both), on Windows from the icon resource compiled into each standalone; macOS's app carries
-# its own (packaging/macos)
-if(UNIX AND NOT APPLE)
-  foreach(t dgl-opengl dgl-opengl-weidinger)
-    target_compile_definitions(${t} PUBLIC DGL_X11_WINDOW_ICON_NAME=pe_window_icon DGL_X11_WINDOW_ICON_SIZE=21510)
-  endforeach()
-elseif(WIN32)
+if(PE_UI AND WIN32) # the standalones' icon (X11's: src/ui/WindowIcon-*.inc; macOS's app carries its own, packaging/macos)
   enable_language(RC)
-  foreach(t dgl-opengl dgl-opengl-weidinger)
-    target_compile_definitions(${t} PUBLIC DGL_WINDOWS_ICON_ID=1)
-  endforeach()
   foreach(p ${PE_PLUGINS})
     file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/WindowIcon-${p}.rc
          "1 ICON \"${CMAKE_CURRENT_SOURCE_DIR}/../packaging/icon/${p}.ico\"\n")
-    target_sources(${p}-jack PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/WindowIcon-${p}.rc)
   endforeach()
 endif()
 
-endif()
-
 # pure logic shared by the DSP and the UI, and its tests (no window)
-add_library(pe_common STATIC src/Autoconnect.cpp src/Catalog.cpp src/Params.cpp src/Ports.cpp src/EngineValues.cpp src/PedalMixer.cpp src/StandaloneAudio.cpp src/ui/About.cpp src/ui/BuildInfo.cpp src/ui/Format.cpp src/ui/Instruments.cpp src/ui/Layout.cpp src/ui/MicMap.cpp src/ui/Spectro.cpp src/ui/Strip.cpp src/ui/StripInteraction.cpp src/ui/Viz.cpp src/ui/Tooltip.cpp src/ui/UiState.cpp src/SharedRegion.cpp src/ui/TelemetryClient.cpp src/ui/CurveEdit.cpp src/ui/FeltEditor.cpp src/ui/NoteHistory.cpp src/MidiMap.cpp src/MidiRoute.cpp src/Morph.cpp src/FileWatch.cpp src/Presets.cpp src/Paths.cpp src/Numbers.cpp src/StateVersion.cpp src/ui/GlCheck.cpp)
+add_library(pe_common STATIC src/Autoconnect.cpp src/Catalog.cpp src/Params.cpp src/Ports.cpp src/EngineValues.cpp src/PedalMixer.cpp src/StandaloneAudio.cpp src/ui/About.cpp src/ui/BuildInfo.cpp src/ui/Format.cpp src/ui/Instruments.cpp src/ui/Tabs.cpp src/ui/WindowModel.cpp src/ui/ModelMenus.cpp src/ui/ModelMidi.cpp src/ui/Tooltip.cpp src/ui/UiState.cpp src/SharedRegion.cpp src/ui/TelemetryClient.cpp src/MidiMap.cpp src/MidiRoute.cpp src/Morph.cpp src/FileWatch.cpp src/Presets.cpp src/Paths.cpp src/Numbers.cpp src/StateVersion.cpp src/host/SessionText.cpp src/ui/GlCheck.cpp)
 target_include_directories(pe_common PUBLIC src src/ui)
 # the shipped full presets, each plugin's (presets/dussek/*.dussek-preset, presets/weidinger/*.weidinger-preset),
 # embedded as text: Presets.cpp parses them (the files name instruments, which the code may not)
@@ -204,8 +162,195 @@ set_target_properties(pe_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(RT_LIB)
     target_link_libraries(pe_common PUBLIC ${RT_LIB}) # glibc before 2.34 keeps shm_open in librt
 endif()
+
+# each plugin's sound
 foreach(p ${PE_PLUGINS})
-  target_link_libraries(${p} PUBLIC pe_common)
+  set(t ${p}-dsp)
+  add_library(${t} STATIC src/PianoPlugin.cpp)
+  target_include_directories(${t} PUBLIC src src/plugins/${p})
+  target_link_libraries(${t} PUBLIC pe_flags pe_common)
+  set_target_properties(${t} PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+endforeach()
+
+# the formats: the plugin behind src/host/Plugin.hpp and, with a window, Window.cpp compiled for each (it asks which)
+function(pe_add_window t p)
+  target_sources(${t} PRIVATE src/host/Window.cpp)
+  target_include_directories(${t} PRIVATE src src/plugins/${p})
+  target_compile_definitions(${t} PRIVATE PE_WINDOW_ICON="ui/WindowIcon-${p}.inc")
+  target_link_libraries(${t} PRIVATE pe_flags pe_common)
+  if(UNIX AND NOT APPLE) # AccessKit's thread outlives the last window: the file stays loaded
+    target_link_options(${t} PRIVATE "LINKER:-z,nodelete")
+  endif()
+endfunction()
+# a file a host loads, `folder` in the build's bin/; `symbols`: the lists of what it exports, one per system
+function(pe_set_module t folder name symbols)
+  set_target_properties(${t} PROPERTIES PREFIX "" OUTPUT_NAME ${name}
+    POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/bin/${folder}/$<0:>
+    ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/obj/${t}/$<0:>)
+  set(symbols ${CMAKE_CURRENT_SOURCE_DIR}/src/host/${symbols})
+  if(APPLE)
+    target_link_options(${t} PRIVATE "LINKER:-exported_symbols_list,${symbols}.exp")
+  elseif(WIN32)
+    target_sources(${t} PRIVATE ${symbols}.def)
+  else()
+    target_link_options(${t} PRIVATE "LINKER:--version-script=${symbols}.version" "LINKER:--no-undefined")
+  endif()
+  target_link_libraries(${t} PRIVATE pe_flags)
+endfunction()
+# macOS: a format's bundle, bin/<name>.<format>, around its file
+function(pe_set_bundle t name format)
+  pe_set_module(${t} ${name}.${format}/Contents/MacOS ${name} ${format}/${format})
+  set_target_properties(${t} PROPERTIES SUFFIX "")
+  set(BUNDLE_FILE ${name})
+  set(BUNDLE_FORMAT ${format})
+  set(bundle ${CMAKE_CURRENT_BINARY_DIR}/bin/${name}.${format}/Contents)
+  configure_file(src/host/Info.plist.in ${bundle}/Info.plist @ONLY)
+  file(WRITE ${bundle}/PkgInfo "BNDL????")
+endfunction()
+
+# the standalone: a JACK client, else on the system's own audio (RtAudio and RtMidi)
+if(UNIX AND NOT APPLE)
+  find_package(PkgConfig QUIET)
+  if(PKG_CONFIG_FOUND)
+    pkg_check_modules(PE_ALSA QUIET alsa)
+    pkg_check_modules(PE_PULSEAUDIO QUIET libpulse-simple)
+  endif()
+endif()
+foreach(p ${PE_PLUGINS})
+  set(t ${p}-standalone)
+  add_executable(${t} src/host/standalone/Main.cpp src/host/standalone/Standalone.cpp
+    src/host/standalone/JackDriver.cpp src/host/standalone/NativeDriver.cpp)
+  set_target_properties(${t} PROPERTIES OUTPUT_NAME ${p} RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/bin/$<0:>)
+  target_include_directories(${t} PRIVATE src/asio)
+  target_include_directories(${t} SYSTEM PRIVATE third_party) # rtaudio, rtmidi
+  target_link_libraries(${t} PRIVATE ${p}-dsp pe_common)
+  if(PE_UI)
+    target_compile_definitions(${t} PRIVATE PE_STANDALONE_UI)
+    pe_add_window(${t} ${p})
+    if(APPLE)
+      enable_language(OBJCXX)
+      target_sources(${t} PRIVATE src/host/standalone/MacLoop.mm)
+      target_link_libraries(${t} PRIVATE "-framework AppKit")
+    endif()
+  endif()
+  if(APPLE)
+    target_link_libraries(${t} PRIVATE "-framework CoreAudio" "-framework CoreFoundation" "-framework CoreMIDI")
+  elseif(WIN32)
+    target_link_libraries(${t} PRIVATE dsound ksuser mfplat mfuuid ole32 advapi32 uuid winmm wmcodecdspuuid)
+    if(PE_UI)
+      set_target_properties(${t} PROPERTIES WIN32_EXECUTABLE TRUE)
+      target_sources(${t} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/WindowIcon-${p}.rc)
+    endif()
+  else()
+    foreach(lib PE_ALSA PE_PULSEAUDIO)
+      if(${lib}_FOUND)
+        target_compile_definitions(${t} PRIVATE ${lib})
+        target_include_directories(${t} SYSTEM PRIVATE ${${lib}_INCLUDE_DIRS})
+        target_link_directories(${t} PRIVATE ${${lib}_LIBRARY_DIRS})
+        target_link_libraries(${t} PRIVATE ${${lib}_LIBRARIES})
+      endif()
+    endforeach()
+  endif()
+endforeach()
+
+include(cmake/Wrappers.cmake)
+# our CLAP once more, inside a wrapper to another format: `define` names it to ClapPlugin.cpp
+function(pe_wrap_clap t p define wrapper)
+  add_library(${t} MODULE src/host/clap/ClapPlugin.cpp ${ARGN})
+  target_compile_definitions(${t} PRIVATE ${define})
+  if(PE_UI)
+    target_compile_definitions(${t} PRIVATE PE_CLAP_UI)
+    pe_add_window(${t} ${p})
+  endif()
+  target_link_libraries(${t} PRIVATE ${wrapper} ${p}-dsp pe_common)
+endfunction()
+
+foreach(p ${PE_PLUGINS})
+  set(t ${p}-vst3)
+  pe_wrap_clap(${t} ${p} PE_WRAPPED_VST3 pe_vst3_wrapper ${PE_VST3_ENTRY})
+  if(APPLE)
+    pe_set_bundle(${t} ${p} vst3)
+  else()
+    # the folder VST3 has for the processor
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _arch)
+    if(_arch MATCHES "^(amd64|x64)$")
+      set(_arch x86_64)
+    elseif(_arch MATCHES "^(i.86|x86)$")
+      set(_arch i386)
+      if(WIN32)
+        set(_arch x86)
+      endif()
+    endif()
+    if(WIN32)
+      pe_set_module(${t} ${p}.vst3/Contents/${_arch}-win ${p} vst3/vst3)
+      set_target_properties(${t} PROPERTIES SUFFIX ".vst3")
+    else()
+      pe_set_module(${t} ${p}.vst3/Contents/${_arch}-linux ${p} vst3/vst3)
+    endif()
+  endif()
+
+  if(APPLE) # AUv2: Logic Pro and GarageBand load nothing else
+    set(t ${p}-au)
+    pe_wrap_clap(${t} ${p} PE_WRAPPED_AU pe_au_wrapper src/host/au/AuEntry.mm src/host/au/AuSession.cpp)
+    pe_set_module(${t} ${p}.component/Contents/MacOS ${p} au/au)
+    set_target_properties(${t} PROPERTIES SUFFIX "")
+    file(READ src/plugins/${p}/PluginInfo.h _info)
+    foreach(v "AU_NAME;NAME +\"([^\"]+)\"" "AU_MAKER;BRAND +\"([^\"]+)\"" "AU_ID;CLAP_ID +\"([^\"]+)\"" "AU_SUBTYPE;UNIQUE_ID +(....)")
+      list(GET v 0 _name)
+      list(GET v 1 _pattern)
+      string(REGEX MATCH "PE_PLUGIN_${_pattern}" _ "${_info}")
+      set(${_name} "${CMAKE_MATCH_1}")
+    endforeach()
+    target_compile_definitions(${t} PRIVATE PE_AU_NAME=${AU_NAME})
+    set(AU_FILE ${p})
+    math(EXPR AU_VERSION "${PROJECT_VERSION_MAJOR} * 65536 + ${PROJECT_VERSION_MINOR} * 256 + ${PROJECT_VERSION_PATCH}")
+    configure_file(src/host/au/Info.plist.in ${CMAKE_CURRENT_BINARY_DIR}/bin/${p}.component/Contents/Info.plist @ONLY)
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/bin/${p}.component/Contents/PkgInfo "BNDL????")
+  endif()
+
+  set(t ${p}-clap)
+  add_library(${t} MODULE src/host/clap/ClapPlugin.cpp)
+  target_include_directories(${t} PRIVATE third_party/clap/include)
+  if(PE_UI)
+    target_compile_definitions(${t} PRIVATE PE_CLAP_UI)
+    pe_add_window(${t} ${p})
+  endif()
+  target_link_libraries(${t} PRIVATE ${p}-dsp pe_common)
+  if(APPLE)
+    pe_set_bundle(${t} ${p} clap)
+  else()
+    pe_set_module(${t} . ${p} clap/clap)
+    set_target_properties(${t} PROPERTIES SUFFIX ".clap")
+  endif()
+
+  set(t ${p}-lv2) # the bundle: the sound side, the window's file and what the turtle writer adds
+  add_library(${t} MODULE src/host/lv2/Lv2Plugin.cpp)
+  pe_set_module(${t} ${p}.lv2 ${p}_dsp lv2/lv2-dsp)
+  add_executable(${t}-turtle src/host/lv2/Lv2Turtle.cpp)
+  foreach(x ${t} ${t}-turtle)
+    target_include_directories(${x} PRIVATE third_party/lv2/include)
+    target_link_libraries(${x} PRIVATE ${p}-dsp pe_common)
+  endforeach()
+  if(PE_UI)
+    target_compile_definitions(${t}-turtle PRIVATE PE_LV2_UI)
+    add_library(${t}-ui MODULE src/host/lv2/Lv2Ui.cpp)
+    target_include_directories(${t}-ui PRIVATE third_party/lv2/include)
+    pe_add_window(${t}-ui ${p})
+    target_link_libraries(${t}-ui PRIVATE pe_common)
+    pe_set_module(${t}-ui ${p}.lv2 ${p}_ui lv2/lv2-ui)
+  endif()
+  if(APPLE)
+    set_target_properties(${t} PROPERTIES SUFFIX ".dylib")
+    if(PE_UI)
+      set_target_properties(${t}-ui PROPERTIES SUFFIX ".dylib")
+    endif()
+  endif()
+  # a cross build runs it through CMAKE_CROSSCOMPILING_EMULATOR
+  add_custom_command(TARGET ${t} POST_BUILD
+    COMMAND ${t}-turtle ${CMAKE_CURRENT_BINARY_DIR}/bin/${p}.lv2 ${p} $<TARGET_FILE_SUFFIX:${t}>
+    VERBATIM)
+  add_dependencies(${t} ${t}-turtle)
 endforeach()
 
 enable_testing()
@@ -213,15 +358,130 @@ enable_testing()
 add_executable(settings_line tools/settings_line.cpp)
 target_link_libraries(settings_line PRIVATE pe_common)
 
-add_executable(ui_tests tests/ui_tests.cpp)
+# offline hosts for the tests (not shipped: outside bin/), each where what it needs is there: the headers
+# (submodules in third_party/), lilv for LV2's. tests/sessions/check.py runs them.
+# Not in a cross build: they run on the machine that builds, and pkg-config finds that one's lilv
+set(PE_TEST_HOSTS_DEFAULT ON)
+if(CMAKE_CROSSCOMPILING)
+  set(PE_TEST_HOSTS_DEFAULT OFF)
+endif()
+option(PE_TEST_HOSTS "Build the offline hosts the session tests use" ${PE_TEST_HOSTS_DEFAULT})
+if(PE_TEST_HOSTS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/clap/include/clap/clap.h)
+  foreach(p ${PE_PLUGINS})
+    add_executable(${p}-presets tools/presets.cpp src/host/clap/ClapPlugin.cpp)
+    target_include_directories(${p}-presets PRIVATE third_party/clap/include)
+    target_compile_definitions(${p}-presets PRIVATE PE_WRAPPED_AU)
+    target_link_libraries(${p}-presets PRIVATE ${p}-dsp pe_common)
+  endforeach()
+  add_executable(claphost tools/claphost.cpp)
+  target_include_directories(claphost PRIVATE third_party/clap/include)
+  target_link_libraries(claphost PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  if(PE_UI AND UNIX AND NOT APPLE)
+    find_package(X11)
+    if(X11_FOUND)
+      target_compile_definitions(claphost PRIVATE PE_HOST_X11)
+      target_link_libraries(claphost PRIVATE X11::X11)
+    endif()
+  elseif(PE_UI AND APPLE)
+    enable_language(OBJCXX)
+    target_sources(claphost PRIVATE tools/macwindow.mm)
+    target_compile_definitions(claphost PRIVATE PE_HOST_COCOA)
+    target_link_libraries(claphost PRIVATE "-framework Cocoa" "-framework Carbon")
+  endif()
+endif()
+if(PE_TEST_HOSTS AND UNIX AND NOT APPLE) # a JACK server for the standalone: LD_LIBRARY_PATH=<build>/fakejack
+  add_library(fakejack SHARED tools/fakejack.cpp)
+  set_target_properties(fakejack PROPERTIES OUTPUT_NAME jack SOVERSION 0 CXX_VISIBILITY_PRESET hidden
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/fakejack)
+  target_link_libraries(fakejack PRIVATE Threads::Threads)
+endif()
+set(VST3_SDK ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vst3sdk)
+set(PE_VST3_HOST_DEFAULT OFF)
+if(UNIX AND NOT APPLE)
+  set(PE_VST3_HOST_DEFAULT ON)
+endif()
+option(PE_VST3_HOST "Build the offline VST3 host the session tests use (tools/vst3host.cpp)" ${PE_VST3_HOST_DEFAULT})
+if(PE_TEST_HOSTS AND PE_VST3_HOST AND EXISTS ${VST3_SDK}/public.sdk/source/vst/hosting/module.h)
+  if(APPLE)
+    enable_language(OBJCXX)
+    set(module_source module_mac.mm)
+    set_source_files_properties(${VST3_SDK}/public.sdk/source/vst/hosting/module_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+  elseif(WIN32)
+    set(module_source module_win32.cpp)
+  else()
+    set(module_source module_linux.cpp)
+  endif()
+  set(hosting ${VST3_SDK}/public.sdk/source/vst/hosting)
+  add_executable(vst3host tools/vst3host.cpp
+    ${hosting}/${module_source} ${hosting}/module.cpp ${hosting}/hostclasses.cpp ${hosting}/pluginterfacesupport.cpp
+    ${hosting}/eventlist.cpp ${hosting}/parameterchanges.cpp ${VST3_SDK}/public.sdk/source/common/commoniids.cpp
+    ${VST3_SDK}/public.sdk/source/vst/utility/stringconvert.cpp ${VST3_SDK}/public.sdk/source/vst/vstinitiids.cpp
+    ${VST3_SDK}/public.sdk/source/common/memorystream.cpp ${VST3_SDK}/public.sdk/source/common/commonstringconvert.cpp
+    ${VST3_SDK}/pluginterfaces/base/coreiids.cpp ${VST3_SDK}/pluginterfaces/base/funknown.cpp
+    ${VST3_SDK}/pluginterfaces/base/ustring.cpp ${VST3_SDK}/pluginterfaces/base/conststringtable.cpp)
+  target_include_directories(vst3host SYSTEM PRIVATE ${VST3_SDK})
+  target_compile_definitions(vst3host PRIVATE $<IF:$<CONFIG:Debug>,DEVELOPMENT=1,RELEASE=1>)
+  target_link_libraries(vst3host PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  if(PE_UI AND UNIX AND NOT APPLE)
+    find_package(X11)
+    if(X11_FOUND)
+      target_compile_definitions(vst3host PRIVATE PE_HOST_X11)
+      target_link_libraries(vst3host PRIVATE X11::X11)
+    endif()
+  endif()
+  if(APPLE)
+    target_link_libraries(vst3host PRIVATE "-framework Cocoa" "-framework CoreFoundation")
+  elseif(WIN32)
+    target_link_libraries(vst3host PRIVATE ole32 shell32)
+  endif()
+endif()
+if(PE_TEST_HOSTS AND APPLE)
+  enable_language(OBJCXX)
+  add_executable(austate tools/austate.cpp tools/macwindow.mm)
+  target_link_libraries(austate PRIVATE "-framework AudioToolbox" "-framework CoreFoundation" "-framework Cocoa" "-framework Carbon")
+endif()
+if(PE_TEST_HOSTS AND UNIX AND NOT APPLE)
+  find_package(PkgConfig QUIET)
+  if(PKG_CONFIG_FOUND)
+    pkg_check_modules(LILV QUIET lilv-0)
+  endif()
+  if(LILV_FOUND)
+    add_executable(lv2render tools/lv2render.c)
+    target_include_directories(lv2render PRIVATE ${LILV_INCLUDE_DIRS})
+    target_link_directories(lv2render PRIVATE ${LILV_LIBRARY_DIRS})
+    target_link_libraries(lv2render PRIVATE ${LILV_LIBRARIES})
+    add_executable(lv2host tools/lv2host.cpp)
+    target_include_directories(lv2host PRIVATE ${LILV_INCLUDE_DIRS})
+    target_link_directories(lv2host PRIVATE ${LILV_LIBRARY_DIRS})
+    target_link_libraries(lv2host PRIVATE Threads::Threads ${LILV_LIBRARIES} ${CMAKE_DL_LIBS})
+    find_package(X11)
+    if(PE_UI AND X11_FOUND)
+      target_compile_definitions(lv2host PRIVATE PE_HOST_X11)
+      target_link_libraries(lv2host PRIVATE X11::X11)
+    endif()
+  endif()
+endif()
+
+add_executable(ui_tests tests/ui_tests.cpp tests/model_tests.cpp)
+if(PE_UI)
+  target_compile_definitions(ui_tests PRIVATE PE_HAS_WINDOW)
+endif()
 target_include_directories(ui_tests PRIVATE tests)
 target_link_libraries(ui_tests PRIVATE pe_common)
 target_compile_definitions(ui_tests PRIVATE PE_INSTRUMENTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../instruments")
 target_compile_definitions(ui_tests PRIVATE PE_TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
 add_test(NAME ui_tests COMMAND ui_tests)
-
-if(PE_UI)
-  foreach(p ${PE_PLUGINS})
-    target_link_libraries(${p}-ui PUBLIC pe_common)
-  endforeach()
+if(PE_UI AND UNIX) # what the windows show, for the window crate's tests
+  add_library(window_fixture MODULE tests/window_fixture.cpp)
+  set_target_properties(window_fixture PROPERTIES PREFIX "" SUFFIX ".so" CXX_VISIBILITY_PRESET hidden)
+  target_link_libraries(window_fixture PRIVATE pe_common)
+  target_compile_definitions(window_fixture PRIVATE PE_INSTRUMENTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../instruments")
 endif()
+
+# the DSP side through its own interface (src/host/Plugin.hpp), as Dussek, without a plugin format
+add_executable(dsp_tests tests/dsp_tests.cpp src/PianoPlugin.cpp)
+target_include_directories(dsp_tests PRIVATE tests src/plugins/dussek)
+target_link_libraries(dsp_tests PRIVATE pe_common)
+target_compile_definitions(dsp_tests PRIVATE PE_INSTRUMENTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../instruments")
+target_compile_definitions(dsp_tests PRIVATE PE_TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
+add_test(NAME dsp_tests COMMAND dsp_tests)

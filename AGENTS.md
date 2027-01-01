@@ -5,7 +5,7 @@ If `private/` exists (the maintainer's private material, a repository of its own
 
 A physically modeled piano (and harpsichords, harps, mallet instruments): measurements from
 freely licensed recordings → a Python prototype that fits each instrument → exported
-instruments → a real-time Rust engine → a DPF plugin (LV2, JACK standalone; VST3/CLAP tested
+instruments → a real-time Rust engine → a plugin (LV2, JACK standalone; VST3/CLAP tested
 once on Linux and Windows).
 
 - `README.md`: the front page; `docs/*.md`: the user-facing description.
@@ -24,7 +24,7 @@ once on Linux and Windows).
 | `proto/export.py`, `proto/export_bars.py`, `proto/export_brass.py` | write `instruments/<project>/` (strings, bars, brass) |
 | `instruments/` | exported instruments, **committed**; re-export after changing a fit, an export or a menu entry |
 | `engine/` | the real-time engine (Rust 2024); `src/bin/`: `render`, `bench`, `midi2wav`, `level` (an export's measured level, kept in its `instrument.json`), `roll` (a rolled piano's export), `brass_check` (the brass players against `proto/brass/port_check.py`); `src/brass/`: the brass family |
-| `plugin/` | DPF wrapper (C++17), two plugins from one set of sources: Dussek (the keyboard instruments) and Weidinger (the brass, a preview bundled in Dussek's releases; `docs/brass.md`), each its `src/plugins/<name>/DistrhoPluginInfo.h`; `src/PluginKind.hpp` (what tells them apart), `src/Ports.*` (which parameters each host sees), `src/Params.*` (the parameter table), `src/PianoPlugin.cpp` (DSP side), `src/ui/` (UI; pure logic in `pe_common`, tested by `tests/ui_tests.cpp`), `presets/` (the shipped presets), `tools/` (`run-standalone.sh`; `lv2render.c`, an offline LV2 host) |
+| `plugin/` | the plugin (C++17; `src/host/`: the formats, `patches/clap-wrapper/`: the mends to the library that makes the VST3 and the AudioUnit), two plugins from one set of sources: Dussek (the keyboard instruments) and Weidinger (the brass, a preview bundled in Dussek's releases; `docs/brass.md`), each its `src/plugins/<name>/PluginInfo.h`; `src/PluginKind.hpp` (what tells them apart), `src/Ports.*` (which parameters each host sees), `src/Params.*` (the parameter table), `src/host/` (the interface between our code and the plugin formats; `clap/`, `lv2/`: our own CLAP and LV2, `Window.cpp` their window), `src/PianoPlugin.cpp` (DSP side, tested by `tests/dsp_tests.cpp`), `src/ui/` (UI; pure logic in `pe_common`, tested by `tests/ui_tests.cpp`), `presets/` (the shipped presets), `tools/` (`run-standalone.sh`; the offline hosts `lv2render.c`, `lv2host.cpp`, `claphost.cpp`, `vst3host.cpp`, macOS's `austate.cpp`; `sessions.py`), `tests/sessions/` (0.6.0's sessions, loaded by `check.py`), `third_party/` (submodules: the CLAP and LV2 headers, and what the test hosts use) |
 | `editor/` | the instrument editor (Rust 2024, egui): `src/` the logic (project files, the mapper ported from `analysis/mapping.py`, measurements, the suggestion, `rule.rs` the rule the pages edit, `wizard.rs`, the driver client), `src/ui/` the window (`steps/` the pages the wizard and a source's tabs share) |
 | `albums/demos/` | original demo pieces (CC0), the script that composes them and one that mixes the ensemble piece's stems; renders in `out/` (not in git) |
 | `data/` | datasets, **not in git**; how to get each one: `docs/getting-data.md`, `data/SOURCES.md` |
@@ -39,8 +39,8 @@ just test            # all four suites in turn, each to its end: ~2.5 min plus t
                      # status non-zero if any failed (each suite's output in
                      # $TMPDIR/dussek-test-logs/<checkout>)
 just test-engine     # engine: cargo nextest, every core (~2 min; a filter after it narrows)
-just test-plugin     # plugin: builds it (DPF, a git submodule, fetched at its pinned commit), then ui_tests
-                     # (last line "N tests, 0 failed checks", exit 0)
+just test-plugin     # plugin: builds it (its git submodules fetched at their pinned commits), then ui_tests and
+                     # dsp_tests (last line "N tests, 0 failed checks"), 0.6.0's sessions ("0 failed"), exit 0
 just test-proto      # prototype: pytest -n auto (~15 s)
 just test-editor     # editor: cargo nextest (~10 s; the corpus test decodes the sets the first time)
 just build           # engine, plugin, editor (release)
@@ -72,7 +72,7 @@ The engine's tests use the committed instruments; a test without its data return
 - After `git stash` / `git stash pop`, `sleep 1; touch` the touched files before cargo: same-second
   mtimes skip the rebuild and an A/B check runs the wrong binary. Never stash while a cargo run
   is going in the background.
-- The UI's drawing has no unit tests. To look at it without a display:
+- The window's tests run without a display (`egui_kittest`). To look at it:
   `Xvfb :97 -screen 0 1600x1000x24 &`, run `plugin/build/bin/dussek` with `DISPLAY=:97` and
   `DUSSEK_AUTOCONNECT=0` (else it links itself to the speakers),
   drive it with `xdotool`, capture with `import -window root`. Under PipeWire the standalone
@@ -103,8 +103,9 @@ The engine's tests use the committed instruments; a test without its data return
   `just report [--snapshot <ref>] [--uprights]` draws the grands' (or the uprights') traits and
   bass attack against their recordings' envelope (`docs/building-instruments.md`, "Listening,
   snapshots and the report").
-- The UI layout is pure (`plugin/src/ui/Layout.cpp`: tabs, groups, compact rows); rows in the
-  content area carry `scrolls` and live in layout coordinates (window + scroll).
+- The plugins' window: C++ decides, Rust draws. `plugin/src/ui/WindowModel.*` gives the window's items (which tabs and rows, their texts,
+  what an edit does; `ui_tests` checks it without a window); `plugin/window` draws them with egui (`cargo test` in `just test-plugin`) and sends the
+  edits back (`src/ui/WindowItems.h`, the C interface); `plugin/src/host/Window.cpp` holds the two together.
 - Fitting an instrument: `python3 proto/build.py build <project>` (the chains: `projects/steps.toml`;
   `status <project>` says what is stale and why; `just fit`, `just status`); `just export
   [<project>]` exports again without refitting (`--only export,export_bars,export_brass`, every project by
@@ -139,7 +140,7 @@ The engine's tests use the committed instruments; a test without its data return
   freezes a copy in `engine/tests/formats/`); `render`'s options are added, not renamed. During 0.x
   a break is a deliberate edit of the lock in a commit that says why.
 - LV2 and the JACK standalone are the targets, of both plugins; VST3/CLAP were tested once by hand (Linux, Windows, macOS; there the AudioUnit too).
-  Both ship in one release, five files (`plugin/tools/package.sh`): Weidinger as a preview, an installer component that can be
+  Both ship in one release, six files (`plugin/tools/package.sh`): Weidinger as a preview, an installer component that can be
   left out (`packaging/split-brass.sh` keeps its instruments apart for the installers).
 
 ## Style

@@ -22,16 +22,17 @@ def load():
 
 
 needs_cargo = pytest.mark.skipif(shutil.which("cargo") is None, reason="no cargo: the crates come from cargo metadata")
-needs_dpf = pytest.mark.skipif(not os.path.exists(f"{P.REPO}/plugin/dpf/LICENSE"), reason="no DPF submodule (just dpf)")
+needs_submodules = pytest.mark.skipif(not os.path.exists(f"{P.REPO}/plugin/third_party/clap-wrapper/LICENSE"),
+                                      reason="no submodules (just submodules)")
 
 
 @needs_cargo
-@needs_dpf
+@needs_submodules
 def test_every_linked_crate_has_its_license_text(tmp_path):
     out = tmp_path / "notices.txt"
     subprocess.run([sys.executable, SCRIPT, "linux", str(out)], check=True)
     text = out.read_text()
-    crates = load().engine_crates("linux")
+    crates = load().linked_crates("linux")
     assert len(crates) > 20
     for p in crates:
         head = f'{p["name"]} {p["version"]} ({p.get("license")})'
@@ -39,20 +40,31 @@ def test_every_linked_crate_has_its_license_text(tmp_path):
         # the section: its head, a rule, the text up to the next rule
         body = text.split(head + "\n" + "-" * 100 + "\n", 1)[1].split("-" * 100 + "\n", 1)[0]
         assert len(body.strip()) > 40, head  # a license, not an empty section
-    # the engine's own crate is not a third party
-    assert not any(p["source"] is None for p in crates)
+    # our own crates are no third party (baseview is, built from a patched copy)
+    assert not any(p["name"].startswith("dussek") for p in crates)
 
 
 @needs_cargo
-@needs_dpf
-def test_dpf_and_what_it_builds_in_are_named():
+@needs_submodules
+def test_the_libraries_that_are_no_crates_are_named():
     text = load().notices("linux")
-    for title in ("DPF, the DISTRHO Plugin Framework", "pugl", "NanoVG", "DejaVu Sans", "RtAudio", "RtMidi",
-                  "The LV2 headers", "The CLAP headers", "libSOFD", "The Rust standard library"):
+    for title in ("Inter, the interface's font", "The standalones' way to the system's audio", "RtAudio", "RtMidi",
+                  "The LV2 headers", "The CLAP headers", "The Rust standard library"):
         assert f"\n{title}" in text, title
-    assert "Filipe Coelho" in text and "Gary P. Scavone" in text and "Bitstream" in text
-    # macOS has no X11 file dialog
-    assert "libSOFD" not in load().notices("macos")
+    assert "Filipe Coelho" in text and "Gary P. Scavone" in text and "AudioUnitSDK" not in text
+    assert all("\nApple's AudioUnitSDK" in load().notices(p) for p in ("macos", "all"))
+
+
+@needs_cargo
+@needs_submodules
+def test_the_window_s_crates_and_fonts_are_named():
+    mod = load()
+    text = mod.notices("linux")
+    names = {p["name"] for p in mod.linked_crates("linux")}
+    assert {"egui", "egui-baseview", "baseview", "accesskit_unix", "rayon"} <= names  # the window's and the engine's
+    assert "egui_kittest" not in names  # a test's
+    for font in ("Hack", "UBUNTU FONT LICENCE", "SIL OPEN FONT LICENSE", "John Slegers"):
+        assert font in text, font
 
 
 def test_a_crate_without_a_license_file_stops_the_release(tmp_path):

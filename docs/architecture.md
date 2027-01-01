@@ -266,10 +266,10 @@ at -126.0 dB on a phrase with slurs, a key in the fade, a chord, a steal, the ai
 
 ## The plugin
 
-`plugin/` is a DPF wrapper in C++17: LV2 and the JACK standalone are the main targets; CLAP and
+`plugin/` is C++17, its CLAP [284] and LV2 [285] our own, its VST3 and AudioUnit the CLAP inside clap-wrapper [286], its standalone our own too [287]: LV2 and the JACK standalone are the main targets; CLAP and
 VST3 are tested on Linux and Windows too. The same sources build two plugins [239]: Dussek (the
 keyboard instruments) and Weidinger (the brass; a preview, in the same releases). Each target's
-`src/plugins/<name>/DistrhoPluginInfo.h` defines `PE_PLUGIN_KIND`; `PluginKind.hpp` holds what tells
+`src/plugins/<name>/PluginInfo.h` defines `PE_PLUGIN_KIND`; `PluginKind.hpp` holds what tells
 them apart (names, IDs, the MIDI map's and the presets' files, the standalone), and `pe_common` takes
 the kind as a value. One internal parameter table serves both; `Ports.hpp` decides which of its
 parameters a host sees, in which order and at which default (Dussek's the first 78 rows, as v0.3.2
@@ -277,6 +277,26 @@ released them, then the rows added since at the table's end: Bass hardness, port
 Bass level and Treble level, ports 79–82; Mid hardness, port 83; Silent keys below,
 port 84; Detail, port 85; the diagnostics after them). The catalog, the MIDI map, the presets and the UI's rows go by the kind: an
 instrument with a `brass` block is Weidinger's, every other Dussek's.
+
+Our code meets the plugin format in `plugin/src/host/` alone [283]. `Plugin.hpp` is the DSP side's
+interface: `PianoPlugin.cpp` implements `pe::host::Plugin` (parameters, groups, programs, states, `run`)
+and asks a `pe::host::Host` for the sample rate, the resources' folder and the like; `clap/ClapPlugin.cpp`
+holds one for CLAP, `lv2/Lv2Plugin.cpp` one for LV2 (its window, `Lv2Ui.cpp`, is a file of its own
+and speaks to it through the host; `Lv2Turtle.cpp`, run by the build, writes the bundle's description; the states reach the window
+through the audio thread by `StateOutbox.hpp`, without a lock). `Window.cpp` opens the window
+in the host's. That window's edits reach the audio thread through `EditQueue`, and a session saved before they are taken has
+them already; `SessionText` is the session's text, the one DPF wrote.
+The VST3 and the AudioUnit compile `ClapPlugin.cpp` once more (`PE_WRAPPED_VST3`, `PE_WRAPPED_AU`), linked with clap-wrapper into
+one file (`plugin/cmake/Wrappers.cmake`; no CLAP is looked up). What a project keeps is DPF's: the class ID, parameter IDs from 2084 in
+VST3 and from 0 in the AudioUnit, the session's text (`au/AuSession.cpp` reads the dictionaries DPF's AudioUnit saved). What is wrong in
+the wrapper is mended by `plugin/patches/clap-wrapper/`, each patch with its reason, on a copy in the build folder; one that
+no longer applies stops the build.
+The standalone is `host/standalone/`: `Standalone.cpp` is the plugin's host and its window's owner, and plays through an
+`AudioDriver`: `JackDriver.cpp` where a JACK server runs (libjack opened at run time), else `NativeDriver.cpp` on the system's audio
+and MIDI (RtAudio, RtMidi). Notes from other threads (the window's keys, RtMidi) reach the audio thread through `MidiQueue`.
+`tools/fakejack.cpp` is a JACK server only pretended, a libjack that plays a file of events to its client, for the tests.
+`dsp_tests` plays the DSP side without a format. Sessions saved by 0.6.0 (`plugin/tests/sessions/`) are
+loaded in every format by offline hosts (`plugin/tools/`) in `just test-plugin`.
 
 - **Parameters**: `Params.hpp` is the interface (indices, symbols, ranges, descriptions). One
   mapping from parameters to the engine's values (`EngineValues`) serves the DSP, the UI and
@@ -288,8 +308,8 @@ instrument with a `brass` block is Weidinger's, every other Dussek's.
   re-export or the editor's rolled preview.
 - **Threads**: a worker builds engines and hands them to the audio thread through single-writer
   atomic slots; it runs at nice 10, its builds on the physical cores but one
-  (`pe_set_build_threads`), and builds nothing before the host's first `activate()` (DPF's VST3
-  editor side is a second instance that never plays). The audio thread swaps them and calls `adopt`.
+  (`pe_set_build_threads`), and builds nothing before the host's first `activate()` (an instance
+  may be made only to be asked). The audio thread swaps them and calls `adopt`.
   A change waits for its engine from the request until the audio thread takes it (a quick build's
   felt still to be measured included); the DSP says so on an output parameter (`diag_working`,
   `Working.hpp`), which the bottom bar shows as "updating…" once it has lasted 0.2 s [229]. The UI
@@ -300,11 +320,15 @@ instrument with a `brass` block is Weidinger's, every other Dussek's.
   `scale_file` (the Scala file's path), and `ui` (the tab, the zoom, the bottom panel).
   MIDI learn's ties live outside the session in `~/.config/dussek/midi-map.txt` [111]
   (Weidinger's in `weidinger-midi-map.txt`).
-- **UI** (`src/ui/`, NanoVG): the layout, formatting and capabilities are pure logic in
-  `pe_common`, tested by `plugin/tests/ui_tests.cpp`. The header carries the instrument, the
-  stops, the motor, the sustain latch, Volume, Panic and the menu (zoom, Copy CLI, Reset). The
+- **UI**: C++ decides, Rust draws [289]. `src/ui/WindowModel.*` holds what the window shows, without a window: the tabs that apply, the
+  rows with their texts and values, the menus, and what an edit does; `plugin/tests/ui_tests.cpp` tests it. `plugin/window` is a Rust crate
+  (egui, on baseview's windows) that draws those items and sends the edits back over a C interface (`WindowItems.h`); one static
+  library holds it and the engine. It names every control for screen readers (AccessKit), draws the drawings
+  (the microphones, the curves, the pad, the strip, the two panels) itself, and is tested without a display (`egui_kittest`).
+  The header carries the instrument, the stops, the motor, the sustain latch, Volume, Panic and the menu (zoom, Copy CLI, Reset). The
   microphone drawing comes from the engine's geometry. The tabs that apply hold the rest (Sound, Morph,
-  Touch, Felt, Mics, Tuning, Condition, Extras, MIDI, About) [47, 212, 233]. The version is
+  Touch, Felt, Mics, Tuning, Condition, Extras, MIDI, About) [47, 212, 233]. baseview is built from a copy with our
+  patches (`plugin/patches/baseview/`, each with its reason), as clap-wrapper is. The version is
   `plugin/CMakeLists.txt`'s project version, the commit `plugin/cmake/BuildCommit.cmake`'s at every build.
 
 ## The editor

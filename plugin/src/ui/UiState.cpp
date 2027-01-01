@@ -1,5 +1,5 @@
+#include "Tabs.hpp"
 #include "UiState.hpp"
-#include "Layout.hpp"
 #include "Params.hpp"
 #include <algorithm>
 #include "Numbers.hpp"
@@ -54,7 +54,7 @@ UiState parseUiState(const char* s)
     int diag = 0;
     if (const char* d = std::strstr(s, ";diag=")) {
         std::sscanf(d, ";diag=%d", &diag);
-        st.diag = diag >= 0 && diag <= 5 ? diag : 0; // StripInteraction.hpp: 4 and 5 a panel without the strip
+        st.diag = diag >= 0 && diag <= 5 ? diag : 0; // 4 and 5: a panel without the strip
     }
     int view = 0;
     if (const char* v = std::strstr(s, ";view=")) {
@@ -84,21 +84,6 @@ std::string formatUiState(const UiState& s)
     char head[96];
     std::snprintf(head, sizeof head, "tab=%u;zoom=%d;diag=%d;view=%d;", s.tab, s.zoom, s.diag, s.view); // integers only
     return std::string(head) + "lo=" + num(s.lo) + ";hi=" + num(s.hi) + ";floor=" + num(s.floorDb);
-}
-
-void minimumWindowSize(double hostScale, uint32_t& width, uint32_t& height)
-{
-    width = (uint32_t)(kMinWidth * hostScale);
-    height = (uint32_t)(kMinHeight * hostScale);
-}
-
-void minimumWindowSize(double hostScale, double scale, float diagLogical, uint32_t& width, uint32_t& height)
-{
-    minimumWindowSize(hostScale, width, height);
-    constexpr float kControlsViewport = 240.0f; // the drawing's rows and a few of the tab's (ui_tests)
-    const uint32_t diagHeight = (uint32_t)std::lround(diagLogical * scale);
-    const uint32_t controlsHeight = (uint32_t)std::lround(kControlsViewport * hostScale);
-    height = std::max(height, diagHeight + controlsHeight);
 }
 
 bool WindowResizeTracker::pending(uint64_t nowMs) const
@@ -173,6 +158,8 @@ WindowPlacementState parseWindowPlacement(const std::string& text)
             hasW = w > 0;
         else if (std::sscanf(line.c_str(), "height=%d", &h) == 1)
             hasH = h > 0;
+        else if (std::sscanf(line.c_str(), "scale=%d", &s.scale) == 1)
+            s.scale = s.scale >= 50 && s.scale <= 1000 ? s.scale : 0;
         else if (std::sscanf(line.c_str(), "maximized=%d", &max) == 1)
             s.maximized = max != 0;
     }
@@ -196,8 +183,21 @@ std::string formatWindowPlacement(const WindowPlacementState& s)
             << "width=" << s.width << "\n"
             << "height=" << s.height << "\n"
             << "maximized=" << (s.maximized ? 1 : 0) << "\n";
+        if (s.scale > 0)
+            out << "scale=" << s.scale << "\n";
     }
     return out.str();
+}
+
+WindowPlacementState placementAtScale(WindowPlacementState s, int scale)
+{
+    const auto at = [&](uint32_t pixels) { return (uint32_t)(((uint64_t)pixels * (uint64_t)scale + (uint64_t)s.scale / 2) / (uint64_t)s.scale); };
+    if (s.scale > 0) {
+        s.width = at(s.width);
+        s.height = at(s.height);
+    }
+    s.scale = scale;
+    return s;
 }
 
 WindowPlacementState loadWindowPlacement(const std::string& config)
@@ -259,6 +259,20 @@ void clampWindowRectToWorkArea(int workLeft, int workTop, int workRight, int wor
         y = workTop;
 }
 
+#ifdef _WIN32
+namespace {
+/// the scale of the screen the window is on, in percent (before Windows 10 1607: 100, saved and read alike)
+int screenScale(HWND hwnd)
+{
+    const HMODULE user = GetModuleHandleW(L"user32.dll");
+    using Dpi = UINT(WINAPI*)(HWND);
+    const auto dpi = user != nullptr ? (Dpi)(void*)GetProcAddress(user, "GetDpiForWindow") : nullptr;
+    const UINT d = dpi != nullptr ? dpi(hwnd) : 0;
+    return d > 0 ? (int)(d * 100 + 48) / 96 : 100;
+}
+}
+#endif
+
 void applyWindowPlacementToNativeWindow(uintptr_t nativeWindowHandle, const WindowPlacementState& wp)
 {
 #ifdef _WIN32
@@ -269,12 +283,15 @@ void applyWindowPlacementToNativeWindow(uintptr_t nativeWindowHandle, const Wind
         RECT rc { (LONG)wp.x, (LONG)wp.y, (LONG)(wp.x + (int)wp.width), (LONG)(wp.y + (int)wp.height) };
         MONITORINFO mInfo {};
         mInfo.cbSize = sizeof(mInfo);
-        int x = wp.x, y = wp.y;
-        uint32_t w = wp.width, h = wp.height;
-        if (GetMonitorInfo(MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST), &mInfo))
-            clampWindowRectToWorkArea(mInfo.rcWork.left, mInfo.rcWork.top, mInfo.rcWork.right, mInfo.rcWork.bottom, x, y, w, h);
+        // first onto its screen, which may have another scale: Windows then sizes the window for it
         if (IsZoomed(hwnd) || IsIconic(hwnd))
             ShowWindow(hwnd, SW_RESTORE);
+        SetWindowPos(hwnd, nullptr, wp.x, wp.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        const WindowPlacementState here = placementAtScale(wp, screenScale(hwnd));
+        int x = here.x, y = here.y;
+        uint32_t w = here.width, h = here.height;
+        if (GetMonitorInfo(MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST), &mInfo))
+            clampWindowRectToWorkArea(mInfo.rcWork.left, mInfo.rcWork.top, mInfo.rcWork.right, mInfo.rcWork.bottom, x, y, w, h);
         SetWindowPos(hwnd, nullptr, x, y, (int)w, (int)h, SWP_NOZORDER | SWP_NOACTIVATE);
         if (wp.maximized)
             ShowWindow(hwnd, SW_MAXIMIZE);
@@ -297,6 +314,26 @@ void applyWindowPlacementToNativeWindow(uintptr_t nativeWindowHandle, const Wind
 #endif
 }
 
+void keepNativeWindowOnScreen(uintptr_t nativeWindowHandle)
+{
+#ifdef _WIN32
+    HWND hwnd = reinterpret_cast<HWND>(nativeWindowHandle);
+    MONITORINFO m {};
+    m.cbSize = sizeof(m);
+    RECT rc {};
+    if (hwnd == nullptr || IsZoomed(hwnd) || IsIconic(hwnd) || !GetWindowRect(hwnd, &rc)
+        || !GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &m))
+        return;
+    int x = rc.left, y = rc.top;
+    uint32_t w = (uint32_t)(rc.right - rc.left), h = (uint32_t)(rc.bottom - rc.top);
+    clampWindowRectToWorkArea(m.rcWork.left, m.rcWork.top, m.rcWork.right, m.rcWork.bottom, x, y, w, h);
+    if (x != rc.left || y != rc.top || (int)w != rc.right - rc.left || (int)h != rc.bottom - rc.top)
+        SetWindowPos(hwnd, nullptr, x, y, (int)w, (int)h, SWP_NOZORDER | SWP_NOACTIVATE);
+#else
+    (void)nativeWindowHandle;
+#endif
+}
+
 bool queryWindowPlacementFromNativeWindow(uintptr_t nativeWindowHandle, WindowPlacementState& wp)
 {
 #ifdef _WIN32
@@ -313,6 +350,7 @@ bool queryWindowPlacementFromNativeWindow(uintptr_t nativeWindowHandle, WindowPl
             wp.y = rc.top;
             wp.width = (uint32_t)(rc.right - rc.left);
             wp.height = (uint32_t)(rc.bottom - rc.top);
+            wp.scale = screenScale(hwnd);
         }
     } else if (!wp.hasBounds) {
         WINDOWPLACEMENT wpl {};
@@ -324,6 +362,7 @@ bool queryWindowPlacementFromNativeWindow(uintptr_t nativeWindowHandle, WindowPl
             wp.y = wpl.rcNormalPosition.top;
             wp.width = (uint32_t)(wpl.rcNormalPosition.right - wpl.rcNormalPosition.left);
             wp.height = (uint32_t)(wpl.rcNormalPosition.bottom - wpl.rcNormalPosition.top);
+            wp.scale = screenScale(hwnd);
         }
     }
     return wp.hasBounds;
@@ -346,10 +385,15 @@ bool saveZoom(const std::string& config, int zoom)
     return saveWindowPlacement(config, s);
 }
 
-UiState initialUiState(const std::string& config)
+int openingZoom(const std::string& config, const std::string& ui)
+{
+    return ui.empty() ? loadSavedZoom(config) : parseSavedZoom(ui);
+}
+
+UiState initialUiState(const std::string& config, const std::string& ui)
 {
     UiState s;
-    s.zoom = loadSavedZoom(config);
+    s.zoom = openingZoom(config, ui);
     return s;
 }
 }

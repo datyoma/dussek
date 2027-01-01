@@ -117,7 +117,15 @@ def installers(v):
     """The installers: (key, system, file, what it needs and holds)."""
     return [("windows", "Windows", f"dussek-{v}-windows-setup.exe", "Windows 10 or newer, 64 bit: the standalone in the Start menu, the plugins, an uninstaller."),
             ("macos", "macOS", f"dussek-{v}-macos.pkg", "Apple silicon or Intel, macOS 13.3 or newer: the app, the plugins (an AudioUnit too)."),
-            ("linux", "Linux", f"dussek-{v}-linux.tar.gz", "x86-64, glibc 2.35 or newer: unpack, run ./install.sh.")]
+            ("linux", "Linux", f"dussek-{v}-linux.tar.gz", "x86-64, glibc 2.35 or newer: unpack, run ./install.sh."
+             + (" For a Raspberry Pi, the arm64 archive below." if arm_archive(v) else ""))]
+
+
+def arm_archive(v):
+    """Linux on ARM's, as `installers`, in the list of files alone: 0.6.0 had none."""
+    if tuple(int(n) for n in v.split(".")) <= (0, 6, 0):
+        return []
+    return [("linux-arm64", "Linux on ARM", f"dussek-{v}-linux-arm64.tar.gz", "64 bit (a Raspberry Pi), glibc 2.35 or newer: unpack, run ./install.sh.")]
 
 
 def structured(v):
@@ -144,7 +152,7 @@ def llms_txt(v):
              "", f"## Instruments ({sum(len(n) for n in groups.values())})", ""]
     lines += [f"- {g}: {', '.join(sorted(names))}" for g, names in groups.items()]
     lines += ["", f"## Download (version {v})", ""]
-    lines += [f"- [{name}]({GITHUB}/releases/download/v{v}/{f}): {note}" for _, name, f, note in installers(v)]
+    lines += [f"- [{name}]({GITHUB}/releases/download/v{v}/{f}): {note}" for _, name, f, note in installers(v) + arm_archive(v)]
     lines += [f"- [Release notes and the portable archives]({GITHUB}/releases/tag/v{v})",
               f"- [itch.io]({ITCH}): the same files, for the itch app's updates", "",
               "## Docs", "",
@@ -157,7 +165,7 @@ def llms_txt(v):
               f"- [Architecture]({GITHUB}/blob/main/docs/architecture.md): how the engine models strings, bars and the room",
               "", "## Optional", "",
               f"- [Credits]({SITE}credits.html): every instrument's license and the recordings it was measured from",
-              f"- [Source]({GITHUB}): Rust engine, C++ plugin (DPF), Python fitting", ""]
+              f"- [Source]({GITHUB}): Rust engine, C++ plugin, Python fitting", ""]
     return "\n".join(lines)
 
 
@@ -218,7 +226,7 @@ def index(clips, groups, ver):
     showcase = f'''
 <section id="listen" class="showcase" aria-labelledby="listen-title">
   <div class="showcase-stage">
-    <img class="showcase-ground" src="screenshots/grand-visualization.png" alt="" width="1800" height="1248">
+    <img class="showcase-ground" src="screenshots/grand-visualization.png" alt="" width="2048" height="1400">
     <h2 id="listen-title" class="showcase-title">{count(len(cards)).capitalize()} kinds of instrument</h2>
     <ol class="cards">{"".join(cards)}
     </ol>
@@ -261,7 +269,7 @@ def index(clips, groups, ver):
 </section>'''
 
     prints = "".join(
-        f'<a class="print print-{i + 1}" href="screenshots/{f}.png"><img src="screenshots/{f}.png" alt="{esc(alt)}" width="1800" height="1248" loading="lazy"></a>'
+        f'<a class="print print-{i + 1}" href="screenshots/{f}.png"><img src="screenshots/{f}.png" alt="{esc(alt)}" width="2048" height="1400" loading="lazy"></a>'
         for i, (f, alt) in enumerate(SHOTS[:3]))
     window = f'''
 <section id="window" class="field field-cyan window" aria-labelledby="window-title">
@@ -275,7 +283,7 @@ def index(clips, groups, ver):
     choices = "".join(
         f'<label class="os"><input type="radio" name="os" value="{k}" data-file="{f}" data-note="{esc(n)}"{" checked" if k == "windows" else ""}><span>{name}</span></label>'
         for k, name, f, n in assets)
-    files = "".join(f'<li><a href="{GITHUB}/releases/download/v{v}/{f}">{f}</a></li>' for _, _, f, _ in assets)
+    files = "".join(f'<li><a href="{GITHUB}/releases/download/v{v}/{f}">{f}</a></li>' for _, _, f, _ in assets + arm_archive(v))
     download = f'''
 <section id="download" class="field field-blue download" aria-labelledby="download-title">
   <div class="download-words">
@@ -351,7 +359,7 @@ def weidinger(clips, ver):
         d = c.get("dir") or c["id"]
         cards.append(f'''
     <li class="card">
-      <img src="screenshots/weidinger-{esc(d)}-bell.png" alt="The {esc(c["title"].lower())}'s bell as it is held, from above and from the front, the microphones at the player's ears" width="868" height="392" loading="lazy">
+      <img src="screenshots/weidinger-{esc(d)}-bell.png" alt="The {esc(c["title"].lower())}'s bell as it is held, from above and from the front, the microphones at the player's ears" width="908" height="416" loading="lazy">
       <div class="card-panel">
         <h3>{esc(c["title"])}</h3>
         <p>{esc(brass_facts(d))}</p>
@@ -361,7 +369,7 @@ def weidinger(clips, ver):
     showcase = f'''
 <section id="listen" class="showcase" aria-labelledby="listen-title">
   <div class="showcase-stage">
-    <img class="showcase-ground" src="screenshots/weidinger-player.png" alt="" width="1800" height="1248">
+    <img class="showcase-ground" src="screenshots/weidinger-player.png" alt="" width="2048" height="1400">
     <h2 id="listen-title" class="showcase-title">{count(len(cards)).capitalize()} wind instruments</h2>
     <ol class="cards">{"".join(cards)}
     </ol>
@@ -382,7 +390,7 @@ def weidinger(clips, ver):
   </ul>
 </section>'''
     prints = "".join(
-        f'<a class="print print-{i + 1}" href="screenshots/{f}.png"><img src="screenshots/{f}.png" alt="{esc(alt)}" width="1800" height="1248" loading="lazy"></a>'
+        f'<a class="print print-{i + 1}" href="screenshots/{f}.png"><img src="screenshots/{f}.png" alt="{esc(alt)}" width="2048" height="1400" loading="lazy"></a>'
         for i, (f, alt) in enumerate(BRASS_SHOTS))
     window = f'''
 <section id="window" class="field field-cyan window" aria-labelledby="window-title">
@@ -452,9 +460,9 @@ performances). {MAESTRO}</p>
 <p>The typefaces: Inter (the Inter Project Authors) and Source Serif 4 (as "Dussek Serif"), both under the SIL Open
 Font License 1.1, served from this site.</p>
 <h2>The software</h2>
-<p>Dussek and Weidinger are free software under the GNU Affero General Public License 3.0. They are built with DPF (the
-DISTRHO Plugin Framework) and what it builds in (pugl, NanoVG, the DejaVu Sans font, RtAudio, RtMidi, the LV2 and CLAP
-headers) and the engine's Rust crates: their licenses are in <a href="third-party-notices.txt">third-party-notices.txt</a>,
+<p>Dussek and Weidinger are free software under the GNU Affero General Public License 3.0. They are built with egui,
+baseview, the Inter font, RtAudio, RtMidi, the LV2 and CLAP
+headers, clap-wrapper, the VST3 SDK, Apple's AudioUnitSDK and the engine's and the window's other Rust crates: their licenses are in <a href="third-party-notices.txt">third-party-notices.txt</a>,
 and every download carries its own copy, THIRD-PARTY-NOTICES.txt.</p>'''
     body = header("", "Credits") + f'<main class="doc credits"><h1>Credits</h1><p>Every instrument is measured from freely licensed recordings; each carries its license and the credits of what it was measured from.</p>{"".join(parts)}{site}</main>' + footer("")
     open(os.path.join(out, "credits.html"), "w", encoding="utf-8").write(

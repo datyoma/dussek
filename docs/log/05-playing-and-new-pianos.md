@@ -5379,4 +5379,347 @@ starts every partial within 40 dB of its strongest whatever else sounds. Holding
 as well cost 16 points of load at 50 % and changed that melody by nothing to measure, so the masking has the ring to itself. Moving
 the slider from 100 to 50 % under a held chord takes away what is covered at once, 43 dB below the peak, without a click.
 
-The limits were set by measurement; a listening test of them on their own is still to come.
+The limits were set by measurement. By ear the lower end is noticeably plainer, and fine for what it is.
+
+Lowered by accident it would stay so unnoticed, since presets and Reset leave it alone and a session keeps it. So the
+bottom bar shows it under 100 % on every tab (`diagBar`; in a narrow window without the zone's name, or in the place of the
+pedals' names), a click opening its row; hosts cannot automate it; and its tooltip begins with leaving it at 100 %.
+
+<a id="step-283"></a>
+## 283. No trial strike where the sub-steps hold
+
+A felt stiffer than fitted (hardness, wear) ran its whole contact on a scratch one before the strike, to see that it holds
+(`stable_hardness`). The plugin's default Condition, 10 %, makes about half the keys a little harder, so most chords paid for it on the
+audio thread. The contact has since got sub-steps, up to 64 of them, which keep the step's ratio at 0.5 (`contact_ratio`; it grew unbounded from about 0.8):
+where they suffice the trial can only say yes, and it is skipped now. Contributed by @datyoma.
+
+The same samples: 216,000 strikes on every struck string instrument (44.1, 48 and 96 kHz, 0.3 to 16 m/s, past the settings' ends; half of them on
+felts with other exponents and cores) get the hardness they had, the ratio at most 13.3 where 32 is the limit, and the trial had not backed off one.
+15 renders (two grands, an upright, the Italian piano, the marimba) are equal to the bit. A test holds the two alike, on a felt beyond the limit too.
+
+The slowest buffer of 64 frames at that wear, in % of its time:
+
+| | Grand A | Upright A |
+|---|---|---|
+| Chords without the pedal | 41 → 20 | 30 → 19 |
+| Dense, with the pedal | 34 → 28 | 27 → 21 |
+
+The mean stays.
+
+<a id="step-284"></a>
+## 284. The plugin behind an interface of our own
+
+DPF is to be replaced (issue 16), format by format, without a player noticing. This step changes nothing they
+could notice; it prepares the two things the replacement needs.
+
+**An interface.** `PianoPlugin` derived from DPF's `Plugin`. It implements `pe::host::Plugin` now (`plugin/src/host/`)
+and asks a `pe::host::Host` for what the format knows: the sample rate, the longest block, the resources' folder,
+whether a value MIDI set can go to the host. `DpfPlugin.cpp` holds one for DPF; another format's side will do
+the same. `PianoUI` keeps DPF's `UI` as its base, through `Editor.hpp`: that class is itself the drawn widget, so there is
+nothing to wrap until the UI is drawn another way. A test holds that no other file includes DPF's plugin side. New,
+too: `dsp_tests` plays the DSP side without any plugin format.
+
+**What 0.6.0 saved.** Its released plugins saved two sessions each in CLAP, VST3 and LV2: a new instance, and one with every
+parameter and state changed (Weidinger has no partner to morph with). `just test-plugin` loads them in the current build, saves them again and compares by key, and
+compares the IDs a host stores. Three offline hosts do it (`claphost`, `vst3host`, `lv2render`), which also play a short
+phrase into a file, the same file at every run with the same time to load: the engine arrives in one of four single blocks before the
+phrase. An instrument that is not installed, a newer release's keys and a locale with decimal commas are
+checked as well.
+
+The AudioUnits' sessions are kept too, saved on a Mac by `austate`, for when another AudioUnit has to read them; no test does yet.
+
+Measured before and after the change: the phrase is the same bytes in all three formats, in both plugins, with the
+default and the changed session, and the three formats give the same file as each other. The saved sessions and LV2's
+turtle files are the same bytes, and six tabs of each standalone's window the same pixels.
+
+Read on the way:
+
+- VST3's parameter IDs start at 2084 (DPF's own four and 2080 MIDI controllers come first), at 2082 in a build without
+  the UI (`-DPE_UI=OFF`).
+- LV2 with no Scala file chosen saves an empty path, which a host using lilv reads back as the path of the state file
+  itself. It is only used when Temperament is "Scala file". It was so before.
+
+<a id="step-285"></a>
+## 285. Our own CLAP
+
+The CLAP is the first format without DPF's plugin side (issue 16): `plugin/src/host/clap/ClapPlugin.cpp` holds the
+`pe::host::Plugin` of step 284 and speaks CLAP itself. The other formats are DPF's as before; the VST3 and the AudioUnit are
+to be made from this CLAP later.
+
+**What stayed.** The parameters' IDs, names, ranges and texts, the ports, the session's text and the order it is applied in. With
+0.6.0's sessions, default and changed, of both plugins, DPF's CLAP and ours play the same samples and save the same bytes. A REAPER
+project with four instances holding those sessions looks the same to the pixel and is saved again with the same states.
+Parameter changes still take effect at the start of a block. The audio ports now say that they are stereo, which DPF left open.
+
+**The window** is the same `PianoUI`, compiled a second time on a base of our own (`Editor.hpp`), in a window of DPF's drawing library
+(`Window.cpp`), which stays until the UI is drawn another way. In a host of our own its pictures are the same pixels, before and
+after a resize.
+
+**What DPF's CLAP got wrong**, found by comparing:
+
+- An edit in the window waited for the next block. In a host that was not processing (REAPER with its audio device closed) a
+  slider moved in the window and nowhere else, and the session was saved without it. Edits go through a queue now, the host is
+  asked to come for them, and what it has not taken yet is saved.
+- A control moved by MIDI (MIDI learn, the brass's mod wheel) was told neither to the host nor to the window.
+- Shown twice, the window ran two timers and left one behind when it closed.
+- An empty or foreign file passed for a session.
+
+`check.py` holds these, with a careless host (no extensions, unknown parameters, more events than a block has room for, broken
+streams, the wrong channels) and a window opened, clicked, resized, closed and opened again under Xvfb.
+
+<a id="step-286"></a>
+## 286. Our own LV2
+
+The LV2 is the second format without DPF's plugin side (issue 16), in `plugin/src/host/lv2/`: `Lv2Plugin.cpp` the sound
+side, `Lv2Ui.cpp` the window, two files as before that speak to each other through the host, and `Lv2Turtle.cpp`, a small program
+the build runs to write what a host reads first. DPF's exported a function of its own for that; ours exports what LV2 asks for and
+nothing else.
+
+**What stayed.** The turtle files are DPF's byte for byte, for both plugins: the URIs, the ports, the presets, the extensions. With
+0.6.0's sessions, default and changed, DPF's LV2 and ours play the same samples and save the same values. REAPER projects go
+from one to the other and back. The windows are the same pixels in REAPER, jalv, Carla and a host of our own. `lv2_validate`
+says the same about both, lv2lint one thing less (the extra function).
+
+**One difference in a session.** With no Scala file chosen DPF's saved an empty path, which lilv reads back as the session's own file.
+Ours leaves it out, and reads the session's own file as none. A preset leaves the player's file alone, as before.
+
+**What DPF's LV2 got wrong**, found by reading and by a careless host:
+
+- The audio thread read the states' texts, for the window, while another thread wrote them. Now the other thread makes the whole
+  message and leaves it in a slot (`StateOutbox.hpp`); the audio thread takes it out, copies it and hands it back to be freed.
+- A state too long for the event buffer was tried and reported on the console in every block. It waits silently now.
+- It crashed when the event ports were not connected and on cut-off messages or states, wrote past an event buffer without room,
+  hid a store's error, and forgot the window's question for the states when the worker was busy.
+- Blocks longer than the nominal length, which a host may send if it names a longer maximum, went without the audio input and
+  without the crossfade to a new engine.
+
+`lv2host.cpp` is that host, and one with a window under Xvfb; `check.py` runs both. Not checked: Ardour, and a real host on Windows or
+macOS.
+
+<a id="step-287"></a>
+## 287. The VST3 and the AudioUnit from our CLAP
+
+Both are now our CLAP inside clap-wrapper 0.18.0 (issue 16): `ClapPlugin.cpp` compiled once more, linked with the wrapper, the VST3 SDK or
+Apple's AudioUnitSDK into one file. DPF makes the standalone alone, and the drawing library.
+
+**What stayed.** The VST3's class ID and its parameters' IDs (from 2084, after what DPF counted before them), names, steps, texts with
+their units, the groups as units, the hidden parameters for MIDI controllers, the session's text. With our offline host DPF's VST3,
+ours and the CLAP play the same samples. A REAPER project saved with DPF's opens with ours, its automation lane on the same parameter;
+rendered there, notes, the pedal, the modulation wheel and the pitch bend give Dussek's samples to the bit.
+Weidinger's differ after 0.7 s, where DPF's own renders differ from one another; ours are the same every time.
+The AudioUnit keeps its codes, IDs and factory presets, and reads the dictionaries DPF's saved.
+
+**What changed.** Automation is followed at its place in the block; DPF's took a block's first value before it and its last after
+it (up to −58 dB apart in that project). Sound and window are one object, so the Analysis and Visualization panels need no help from
+the host. Automation of DPF's hidden "Current Program" is lost.
+
+**What the wrapper got wrong**, mended by nine patches (`plugin/patches/clap-wrapper/`), one of them the AudioUnit's; leaving
+out any one of the VST3's eight shows in a test: of a controller's points only a block's last was sent, its value cut off instead of rounded (67 of 128 one too
+low from a host that keeps 32-bit floats; a quick lift of the pedal was lost); without an input bus there was no sound; the window outlived
+its parent and ended the host; a process that ended with the plugin loaded was aborted; an unknown parameter ID crashed; a second
+view was not counted; 16 program lists and a unit for each MIDI channel; a window at 33 frames a second; a line on the console for every instance.
+
+`vst3host` got a window of its own, a careless mode, and two plugins in one process; `check.py` runs them. Built on Linux; compiled for
+Windows with MinGW. Not checked: the AudioUnit, which only a Mac can build (CI: `auval`, 0.6.0's sessions), and a real host on
+Windows or macOS.
+
+<a id="step-288"></a>
+## 288. Our own standalone
+
+The standalone is ours too (issue 16), in `plugin/src/host/standalone/`: a JACK client that opens libjack at run time, else the
+system's audio by RtAudio and RtMidi, with the choice of engine, device and buffer size it had (step 215 and before). What is left of DPF is the
+drawing library, and its plugin side where a build asks for it to compare.
+
+**How it is compared.** `tools/fakejack.cpp` is a libjack without a server: it plays a file of events to its client, writes down what
+the client asks for and keeps what it plays. DPF's standalone gives the same samples each time under it, and ours gives DPF's to the bit, in both
+plugins, also when the block size doubles half way. The ports, their order and names, the window's pixels before and after a click
+and when opened again, its place and the session are the same.
+
+**What DPF's got wrong.** A parameter without a controller of its own counts as controller 0's there, so a bank select (controller 0, value 0)
+on channel 1 moved the first: Weidinger's volume, to silence, and Dussek's 8' stop. Ours leaves MIDI to the plugin.
+
+**What else changed.** The outputs are linked by the client itself; a second client looked for them by the name before, and a second Dussek,
+which gets another name, stayed unlinked. Without audio the program says why, on Windows and macOS in a message, and exits with 1. The rate or the
+block size changes under a lock the audio thread only tries: that block is silent.
+
+`check.py` runs three cases on the pretended server: the bank select and the links (both fail with DPF's), the server's end, another
+block size. The Windows program was built with MinGW with an engine that is only a stand-in, and tried under Wine: window, WASAPI, DirectSound,
+another buffer size. Not checked: macOS, real Windows, ASIO, a real keyboard. The AudioUnit's window had lost the room at its lower edge
+for a host's resize corner in step 287; it has it again, not checked on a Mac either.
+
+<a id="step-289"></a>
+## 289. DPF's plugin side is gone
+
+The last stage of issue 16 before the window itself: the build has no DPF submodule any more. What the window still draws with, DPF's DGL (pugl,
+NanoVG, the file dialog), is in `plugin/third_party/dgl`, 96 files, RtAudio and RtMidi beside it, each byte for byte as in the
+commit we were pinned to (4238e1c7, 2025-10-23; pugl at 5e2621d7). `plugin/cmake/Dgl.cmake` builds it, once per plugin under a namespace of its
+own. Left out: Cairo, Vulkan, Haiku, WebAssembly and web views; DPF's CMake had built the last in by a slip, 55 KB of each file with a window.
+
+**What went.** `DpfPlugin.cpp`, the UI's second base class (`PE_OWN_EDITOR`), the comparison builds (`PE_DPF_FORMATS`: the comparison is now
+with a release's files), the macros only DPF read. `DistrhoPluginInfo.h` is `PluginInfo.h`, its macros `PE_PLUGIN_…` and `PE_UI_…`;
+`just dpf` is `just submodules`. What a project keeps still carries DPF's names (`urn:distrho:`, `__dpf_…`, the VST3 class ID): sessions
+hang on them. On macOS a CLAP's and a VST3's bundle are `de.ccoors.<name>.<format>`, no longer `studio.kx.distrho.<name>`.
+
+**Checked** against step 288's build: the samples of the CLAP, VST3, LV2 and standalone to the bit, the LV2's turtle files, the VST3's IDs,
+the exported symbols, every window's pixels, the folder dialog; both plugins. The LV2's sound half no longer links X11 and D-Bus. The build
+without a window, all formats on Ubuntu 22.04 (without JACK's headers, which CI no longer installs) and with MinGW (the engine a stand-in in both),
+the Windows program under Wine. Not checked: macOS, where nothing since step 287 was built; the copy's includes and the frameworks were gone through by hand.
+
+**A crash found on the way**, there since step 287: on Linux a VST3 host kept a timer of ours that was freed, from the second opening of the
+window on. clap-wrapper registers a timer that has ended once more when a window comes back, then frees its handler for the next one. The new handler
+mostly lands on the same address, so it was seen as one crash in some ten runs on a busy machine. The wrapper's mend 04 covers it; `vst3host` tells of a
+timer registered at 0 ms, and `check.py` fails on it. All session checks and the unit tests ran under AddressSanitizer after: no other memory error.
+
+<a id="step-290"></a>
+## 290. The window in egui; nothing of DPF is left
+
+The last stage of issue 16. NanoVG, pugl and the file dialog go (`plugin/third_party/dgl`, 96 files), and with them our pixel layout: the window
+is a Rust crate, `plugin/window`, drawn with egui on baseview, in the plugin's own process and file. Two reasons: DPF's future was not ours to
+trust, and NanoVG cannot tell a screen reader anything (issue 17).
+
+**How it is cut.** What the window shows is decided without a window, in `WindowModel`: the tabs, the rows with their texts, the menus, what an edit
+does. The crate draws a list of such items and answers with edits, over a small C interface whose structs both sides check. So the rules (what
+applies to an instrument, the limits, the labels) stayed where they were tested, and none is written twice. The drawings (the microphones, the velocity curve,
+the felt, the morph's pad, the strip, the two panels) are the crate's; the spectrogram's and the visualization's numbers were compared with the old code's
+before it went. A plugin holds one Rust library, with the engine in it: two would each bring their own standard library.
+
+**What it took outside our code**: sixteen patches to baseview (`plugin/patches/baseview/`, each with its reason: a host's resize, the
+keyboard's modifiers, closing without a crash when the driver goes with the file on Ubuntu 22.04, GLX where there is no EGL, a panic that closes the window and not the host, …) and three more to clap-wrapper (twelve there).
+
+**What changes for a player.** Inter instead of DejaVu Sans, 1024 × 700 instead of 900 × 624, rows with more room, their name, slider and value on
+one line; everything by keyboard; names and values for screen readers through AccessKit (read back over Linux' accessibility bus).
+A driver that cannot open the window leaves a plugin that plays.
+
+**Size.** The file grew to 48 MB with the new window. The linker now drops what nobody calls and `package.sh` the symbols: the standalone is
+18 MB. The build needs no OpenGL or X11 headers any more; both are loaded at run time.
+
+**What the review found.** On a Mac nothing would have moved: DPF ran a timer there for the window's edits, and ours was an empty function; the
+AudioUnit's wrapper never says "show", which starts it; the standalone took no events and thought its window closed. No check opened a window there. Now the
+test hosts do (`plugin/tools/macwindow.mm`: the CLAP's and the AudioUnit's, clicked, closed, opened again), and CI looks whether the standalone stays open.
+
+**What a day on a real Windows found.** REAPER crashed as it closed once the CLAP had been removed: baseview asks for its OpenGL functions
+on a hidden window it never destroyed, and that window's messages went to a file no longer there. Opened in a small window the CLAP froze with its default values
+(a paint message never answered, so no timer ran; and the size a host gives before the parent was dropped). The host's list of the parameters took a minute and 7 GB: our
+diagnostics are numbers of 24 bits, told as steps; they are hidden now, no steps, and no longer told to the host, which took them for the parameter
+touched last. A click left the keyboard with the plugin, so the host's Space did nothing; the hook that takes keys from a host took a menu's too. A value moved shortly after another could show the one before
+(the host's echo, taken for the news). And the mutes no longer wrapped. A tester's wishes: Up and Down choose in a closed menu, and the portable archive's plugin finds the instruments beside it.
+On a Mac without a graphics card (CI's) the window now draws in software, so CI opened one there for the first time, and found an AudioUnit's view that stayed empty
+while the host still kept the one before.
+
+**And the second.** All of that held (the crash was provoked in the old build by the same steps, and not in the new), NVDA read every control it met, and
+at 150 % the window was sharp and in place. New: in the VST3 REAPER kept an old value after about one typed one in four. clap-wrapper told the host of an edit while the controller's
+own value was still the one before, and a host that reads it back at once notes that; a drag's last value came after it, a typed one has no after. At 150 % REAPER tells
+a window's size before its scale, and the size was dropped with the scale. Presets named Café and Cafü shared the file `Caf__`, the second over the first:
+a preset now goes over the one of its name only. After a choice by keyboard the focus stays on its menu, keys typed right after a click on a value are the value's, and
+a reader hears whether a menu is open and which entry of how many it is on. Page Up and Down move a slider by a tenth, Home and End to its ends.
+
+**And the third.** The values and the presets held. At 150 % the size was still lost: the window opened as it should, then handed the host a wish
+from its making, the default at the screen's scale; a size told since then now drops that wish. At 100 % the VST3 lost it with REAPER's restart, which
+keeps a CLAP's size but not a VST3's: the session holds it now (`window_size`, with the scale it is at). A digit typed within the frame of the click went nowhere, the text being
+there only in the next: it waits for it. Tab went round in the window and never came from REAPER's own controls: it leads in as into any
+control now, and at the last one on to the host's next (Windows). A text left as it was is no edit (Enter rounded 4.44 to 4.40), Tab after a value typed by mouse goes on
+from that value, Home and End go through an open menu, and of presets alike the one saved or chosen last is shown, whose name Delete takes. Not explained: with one
+tool that sends keys, the open text missed some in the VST3.
+
+**And the fourth.** The sizes, Tab from the host and back to it, and a value typed by mouse hold. REAPER took 8 to 10 s to quit within a second of a new
+Hammer hardness: the worker measured the felt's levels to the end while the plugin's destructor waited. The measurement asks a flag before each
+strike now (`pe_cache_set_stop`) and the plugin is gone within 0.5 s; what the cache keeps stays as it was. Tab in an open list went on behind it and left it open: it
+closes the list and goes on from its control.
+
+**And the fifth.** The VST3 in REAPER lost keys, 16 of 18 typed quickly and 10 of 30 typed slowly; the CLAP none, nor either under Wine. A build that
+logged each key showed them come as far as the hook: a key goes down, its character follows as a message of its own, and of REAPER's loops the one that
+asks for posted messages alone (`PM_REMOVE | PM_QS_…`) sometimes takes that one. The hook compared the flags with `PM_REMOVE` and let it by, and the loop's
+`IsDialogMessage` dropped it. The hook looks at the one bit now (baseview's patch 17). A small host with such a loop, under Wine and given the flags and the dropping
+as Windows has them, lost 18 of 18 before and none after; REAPER on Windows then none of 60. Alt with a letter, while a value was typed, wrote the letter into it:
+keys with Alt are the host's now, and open its menus (patch 18). The standalones were blurred at 150 %: a window drawn by OpenGL has the
+program's DPI awareness, which DPF's standalone declared and ours did not. It does at its start now, per monitor, and `window.txt` keeps the screen's scale
+with the window's size (without it, a release's, the size stands). A zoom that takes the standalone's window past the screen's edge moves it back (Windows).
+
+**And the Mac.** A MacBook with an M1 Max, macOS 27.3, REAPER and GarageBand. The VST3 cut every held note after 0.2 to 0.3 s. A host's `reset()` asked for
+a restart, which lets every key up, and clap-wrapper resets as it stops: each restart asked for the next, 113 to 124 of them in 2 s in a small
+host that does as asked (ours had ignored the request). In REAPER's offline render the CLAP and the AudioUnit lost the first note to a single one. `reset()`
+clears the sound before the next block now and asks for nothing (`pe_reset`: no fade, a note at the next sample plays). REAPER under Wine showed the same: of five
+2 s notes the VST3 held none past 0.9 s, now both formats all of them, alike.
+In the window every second picture was missing until the next event: baseview's waker, called while a frame is drawn, let its request go with that
+frame (patch 19). An opened menu stayed empty, a zoom half done, the spectrogram stood still under a held key. The first Tab after a click went to
+REAPER too, which moved its focus to its toolbar (patch 20). The AudioUnit's page did not follow a view that is stretched (clap-wrapper's patch 13). The standalone
+has a Window menu (Close, Minimize, Enter Full Screen, with their keys), stays on the screen when a zoom makes it larger, and fills it still when zoomed in full screen.
+On every system: a control the keys go to is scrolled into view (the arrow keys moved a microphone nobody saw chosen), the drawing's scroll bar stands
+beside its values, and the header's volume is not cut.
+
+A second round on that Mac found those gone but one, and more. With a panel open the CPU stood higher (Dussek's analysis 26.9 % for 7.0). Every
+picture asks for the next one with a delay, and baseview kept each request, also the ones the mouse brought in between; a picture answers the requests
+before it now (patches 21, 22). That was not the reason, though: the third round measured 17 to 21 % with the analysis open in all three builds, the first one too. REAPER sizes only its own view around an AudioUnit's: ours looks at it and keeps its margins (clap-wrapper's patch 14). Escape
+in a menu closed REAPER's window too: while the page wants the keys none goes on; while a text is typed Command+A, C, V, X and Z come here before a host's
+menu, and a dead key makes its accent (patch 23). The view fills a window that came into full screen (patch 24).
+On every system: a double click on a value chooses all of it (a slow one chose a word, and typing left the rest), an open text field takes the keyboard back,
+Tab goes on from what was clicked, Return opens a menu again that Escape has closed (standalone), the entry of a menu the keyboard is on has a frame, and a window
+zoomed past the screen comes back to its size.
+
+A third round found the AudioUnit's size, the full screen, the double click and GarageBand's editing keys right, and these not. In REAPER Escape in a menu still closed
+its window, and in a name Space started playback and Command+V did nothing: REAPER looks at every key in its application's `sendEvent:`, before any view gets it. There,
+and only while the page wants the keys, our window comes first now (patch 25). The letter after a dead key was lost: the layout's translation seems to leave a state beside the
+letter it writes, which was taken for another dead key. Tab goes on from a clicked tab, choice or button too, not only from a slider or a menu.
+A plugin opened for the first time took the last zoom, but told the host the size at 100 %: 200 % stood in a window for 100, and 100 % chosen there
+halved that. The next zoom goes from the size it wanted now, and on macOS the host is told the size with the zoom, as far as the screen has room. A session's own
+zoom is there from the start; it came after the window's size and scaled it.
+Not mended: AccessKit's classes have fixed names, so of two plugin files with it in one process (Dussek and Weidinger, or a CLAP and a VST3) only the first
+loaded has anything for a screen reader.
+
+At last egui 0.38, with egui-baseview 0.10.0 (0.9.0's source, for the new egui): the window's own code did not change, and the first page on Linux
+is the same picture but for about a hundred pixels. The Mac and Windows rounds above were on 0.37;
+one more of each on 0.38 found nothing that broke. The Windows one (REAPER at 150 %, Remote Desktop, NVDA) found an older fault: a new plugin with a zoom of 150 % picked
+before drew at 150 % in a window for 100. The host was told the size at 100 % and the larger one was only a wish of the open window's, which a size told by the host drops, and
+REAPER tells back the one it was told. The host is told the size with the zoom from the start now, as on macOS; the session checks have a host that tells it back, and the VST3.
+
+The Mac's window checks then failed on GitHub's Apple silicon machine, whose screen is small, and the cause was the test host: AppKit cut its window to 653 of
+724 pixels, so the AudioUnit's view stood 71 too high in it (571 for 500) or, larger than its room, did not follow. The host's window is as large as it is told
+now. A typed value arrived, but after the half second the check gave it: it waits for the edit, as after a click.
+
+**Checked**: `ui_tests` (284; about 120 tests of the old layout's pixels went with it), the crate's 160 without a display, the session checks with windows opened, resized
+and closed in every format on Linux, also on Ubuntu 22.04; the Windows program's tests in CI. By hand on Windows 11 (REAPER, over Remote Desktop), and with NVDA by the reporter of issue 17. On a Mac by hand three times, VoiceOver only in part. The third round's fixes there too, in REAPER (every format; clicks and keys sent from inside the program) and in GarageBand, partly by hand;
+not with the German layout.
+What a project keeps still carries DPF's names (step 289), and the standalone's `NativeDriver.cpp`, begun as a file of DPF's, its author's notice.
+
+<a id="step-291"></a>
+## 291. Keys with depth, in their own shape
+
+The keyboard strip was 50 points high at any width: a white key was 6 times as long as wide in a narrow window, 1.4 times in one of 1900 points, flat
+rectangles in both. The strip's height follows its keys' width now: 4.6 widths long (a real key's 6.4 would take too much of the page), at most 16 % of the
+window's height, at least 42 points. At the default 1024 × 700 that is 82 points, at 1900 × 1000 160, at 560 × 420 the 42.
+
+Each key has faces: a white one its top, lit from the upper left, and its front below it; a black one its sides, its top and the slope at its end, and
+a shadow on the white ones; all lie in the shadow of what stands behind them. The shadow is eight rounded layers, each a little larger: the first one,
+strips that faded one way, ended in hard lines at a key's end. A held key goes down: its front goes out of sight, its neighbor shades
+it, a black one's shadow shrinks. The black keys and the reversed keyboards' ebony naturals are darker than before; gray where nothing plays and blue for held
+and ringing ones stay. Keys beyond the recorded ones were tinted amber, which looked dirty on shaded keys: they are a little
+dimmer now (an amber line along the back, amber fronts and a marker at each end were tried);
+every shade comes from the key's own, so the reversed keyboards have the same depth.
+
+The plugin and `--video` had each its own keys. `engine/src/keys.rs` has them for both: where each lies and its faces, as areas with a color from
+one side to the other; the window fills them as one egui mesh, the video with tiny-skia. The video's keys are 163 pixels long at 1080p (120 before), and
+the strings above give that room. Drawn for every frame the keys took 18 ms of a core
+at 1080p, on 36 for all of it before; they are drawn when one goes down or up now, and kept for the frames between: 38 ms.
+
+**Checked**: the faces' tests in the engine, the strip's proportions and its hand in the window's; the standalone looked at on a virtual display at the three sizes
+above and at twice the scale, a harpsichord's reversed keys too, and two clips (1920 × 1080, 480 × 270).
+
+<a id="step-292"></a>
+## 292. Linux on ARM in the releases, and a window for a Raspberry Pi
+
+People play Dussek on a Raspberry Pi and had to build it there. The release workflow's Linux job runs twice now, on x86-64 and on GitHub's ARM machine,
+in the same Ubuntu 22.04 (glibc 2.35): `dussek-<version>-linux-arm64.tar.gz` is the release's sixth file, on itch.io a channel of its own. The engine had its ARM
+paths already (step 280), and the Mac's Apple silicon half runs them. On the website it is in the list of files, from the first release that has it.
+Not for a 32-bit system. Windows on ARM has no build of its own: it can emulate x86-64, and a plugin of its own would load only in a host of its own.
+
+The window of step 290 would not have opened on a Pi. It asked for OpenGL 3.2 and nothing else; a Pi 4's and 5's driver has 3.1, a Pi 3's 2.1, and the standalone ended
+with "no window can be opened". egui draws with 2.1 too. On Linux the window asks for 3.2 and, where that fails, for 2.1, for which a driver gives the newest it has
+that goes with it (baseview's patch 26, through EGL and GLX). The message for a display without either names the version it needs.
+
+**Checked**: the standalone on a virtual display with Mesa's software renderer held to 3.1 and to 2.1: no window before, now the same picture to the pixel as with
+today's version, through EGL and through GLX. CI opens the windows with both versions (`ci.yml`), and builds, renders, packages and installs on ARM for each pull
+request (`platforms.yml`). CI's archive on a Raspberry Pi 4 (Debian 13, 64 bit): it installs and uninstalls, the standalone opens its window on a virtual display with
+Mesa's software renderer, at its own version, 3.1 and 2.1 the same picture, and renders demo 3 (195 s) 1.7 times as fast as it plays on four cores, 3.0 times at 0 % Detail;
+the render is x86-64's to -160 dB, both with four threads. On the Pi's own graphics (V3D 4.2,
+OpenGL 3.1 at most; cage without a screen, Xwayland) the window opens and draws too; the standalone at rest takes 13 % of a core. Not tried: a Pi 3, a real
+screen, live playing.

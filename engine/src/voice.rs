@@ -1468,7 +1468,9 @@ impl Voice {
     /// stays in the convolvers) once the felt is stiff enough against a light hammer and
     /// the string's own response; whether it does depends on the whole coupled system.
     /// A felt at least as soft as fitted is as stable as the fitted one; a stiffer one
-    /// (hardness above 1, wear) is run on the scratch contact and backed off until it holds.
+    /// (hardness above 1, wear) is run on the scratch contact and backed off until it holds, but only
+    /// where the sub-steps are not enough: up to `MAX_SUBSTEPS` of them keep the step's ratio at
+    /// CONTACT_RATIO_MAX, and the contact holds anyway (every fitted felt, whatever the settings).
     ///
     /// The explicit step's stability bound (`contact_ratio`) is already computed for
     /// `Contact::start`; while the chosen sub-step count is not clamped, that bound puts
@@ -2152,6 +2154,36 @@ mod tests {
             }
             assert!(v.vert.n > 0 && v.horiz.n > 0, "at {detail}: {} and {} modes", v.vert.n, v.horiz.n);
         }
+    }
+
+    /// The hardness a strike gets without its trial contact is the one the trial would give.
+    #[test]
+    fn a_strike_the_sub_steps_hold_needs_no_trial() {
+        let (mut held, mut backed) = (0, 0);
+        for dir in ["grand_a", "upright_a", "italian"] {
+            let Ok(inst) = crate::Instrument::load(format!("{}/../instruments/{dir}", env!("CARGO_MANIFEST_DIR"))) else { continue };
+            // the last: a felt no hammer has, beyond what the sub-steps hold
+            for (key, felt) in [(0, 1.0), (39, 1.0), (75, 1.0), (87, 1.0), (87, 1e9)] {
+                let mut note = inst.notes[key].clone();
+                note.phys.felt_k.iter_mut().for_each(|k| *k *= felt);
+                let mut v = Voice::new(&note, 44100.0, inst.reference_sr, inst.contact_max_s, inst.contact_separation_s, 64);
+                for speed in [0.5, 5.0, 16.0] {
+                    for (hardness, dp) in [(1.03, 0.0), (0.3, 0.6), (20.0, 0.0), (130.0, 0.6)] {
+                        let mut tried = hardness;
+                        for _ in 0..BACKOFF_TRIES {
+                            if v.contact_holds(&note, speed, tried, dp) {
+                                break;
+                            }
+                            tried *= STIFFNESS_BACKOFF;
+                        }
+                        let got = v.stable_hardness(&note, speed, hardness, dp);
+                        assert_eq!(got, tried, "{dir} key {key}, felt × {felt}, speed {speed}, hardness {hardness}, dp {dp}");
+                        if felt == 1.0 { held += 1 } else if got < hardness { backed += 1 }
+                    }
+                }
+            }
+        }
+        assert!(held == 0 || backed > 0, "no strike was backed off: the trial itself is not tested");
     }
 
     #[test]

@@ -133,6 +133,10 @@ void pe_cache_free(PeCache* c);
  * For a morph's pad dragged with a felt set: each point plays at once, the last one measured after */
 void pe_cache_set_quick(PeCache* c, bool quick);
 bool pe_cache_provisional(const PeCache* c);
+/* a flag (0 or 1, written atomically, by any thread) that ends the cache's builds once it is 1; null: none.
+ * What a build measures takes seconds, and a plugin that is closed does not wait for it: the build
+ * returns null. It outlives the cache */
+void pe_cache_set_stop(PeCache* c, const uint8_t* stop);
 
 /* the player's felt (engine/src/felt.rs, design 2026-10-22-felt-controls): per quantity up to 8 points
  * (keys strictly rising 21..108) of bends on the shipped felt, linear between them, held beyond:
@@ -375,6 +379,8 @@ void pe_all_keys_up(PeEngine* e);
 /* panic: every key and pedal released, the output faded to nothing over 20 ms, then every
  * string, the sympathetic ring and the radiation's and room's tails cleared */
 void pe_silence(PeEngine* e);
+/* the sound cleared at once, every key and pedal released: notes of the next sample play */
+void pe_reset(PeEngine* e);
 /* input: mono, frames floats, exciting the strings at PeParams.input (null: none); it may not
  * alias left or right */
 void pe_process(PeEngine* e, const float* input, float* left, float* right, uint32_t frames);

@@ -46,7 +46,9 @@ instrument and the features. From the [releases](https://github.com/ccoors/dusse
   an AudioUnit, the one Logic Pro and GarageBand load). It is not signed
   by a registered developer: right-click it and choose Open, or allow it in System Settings →
   Privacy & Security ("Open Anyway").
-- **Linux** (x86-64, glibc 2.35 or newer): unpack `dussek-<version>-linux.tar.gz` and run
+- **Linux** (glibc 2.35 or newer): unpack `dussek-<version>-linux.tar.gz` (x86-64) or, in the releases
+  after 0.6.0, `dussek-<version>-linux-arm64.tar.gz` (64-bit ARM, such as a Raspberry Pi with a 64-bit
+  system; [Detail](docs/plugin.md#extras) makes the sound cheaper for a slow one), and run
   `./install.sh` (for you, under your home folder) or `sudo ./install.sh --system` (for every
   user); `./uninstall.sh` (or `sudo ./uninstall.sh --system`) removes it.
 
@@ -66,12 +68,12 @@ date.
 You need Rust (with `cargo-nextest` for the tests), CMake, a C++17 compiler, Python 3.11 or newer
 with the packages of `requirements.txt` (`pip install -r requirements.txt`: numpy, scipy,
 soundfile, matplotlib, mido, and pytest for the tests), and [just](https://github.com/casey/just).
-On Linux the plugin needs the development packages of OpenGL, X11, JACK, ALSA and PulseAudio
+On Linux the plugin needs the development packages of ALSA and PulseAudio
 (`.github/workflows/ci.yml` lists Ubuntu's).
 
 ```sh
 git clone --recursive https://github.com/ccoors/dussek.git && cd dussek
-just build         # the engine, the plugin (DPF comes as a git submodule) and the editor
+just build         # the engine, the plugin (its libraries come as git submodules) and the editor
 just install       # links the plugin into ~/.lv2, ~/.clap, ~/.vst3; the instruments into ~/.local/share
 just standalone    # the JACK standalone under PipeWire, with an ALSA MIDI port
 just midi2wav instruments/grand_a song.mid song.wav   # a MIDI file rendered offline
@@ -93,8 +95,8 @@ yourself, get the datasets first ([docs/getting-data.md](docs/getting-data.md)).
 ## Licenses
 
 - The code: [AGPL-3.0-or-later](LICENSE).
-- The libraries built into the plugins and standalones (DPF and what it builds in, RtAudio,
-  RtMidi, the engine's Rust crates): their licenses are in each download's
+- The libraries built into the plugins and standalones (egui, baseview, clap-wrapper, the VST3 SDK,
+  Apple's AudioUnitSDK, RtAudio, RtMidi, the Inter font, the other Rust crates): their licenses are in each download's
   `THIRD-PARTY-NOTICES.txt` (`packaging/notices.py` writes it).
 - The instruments: each carries `instruments/<dir>/LICENSE.md` with its license and the credits
   of the recordings it was measured from. They are CC BY 4.0, except Upright C, which is
@@ -175,7 +177,7 @@ change goes in.
 | `proto/` | the offline model, its fits and the exports (Python) |
 | `instruments/` | the exported instruments |
 | `engine/` | the real-time engine (Rust) and its tools |
-| `plugin/` | the DPF plugin (C++) and its UI; `plugin/dpf`: DPF, a git submodule |
+| `plugin/` | the plugin (C++) and its UI; `plugin/window`: the window (Rust, egui); `plugin/third_party`: RtAudio, RtMidi and baseview, copied; the CLAP and LV2 headers, clap-wrapper and the SDKs of VST3 and AudioUnit, git submodules |
 | `editor/` | the instrument editor (Rust, egui) |
 | `albums/demos/` | original demo pieces (CC0) and the scripts that compose and mix them |
 | `data/` | the datasets (not in git; `data/SOURCES.md`) and test MIDI files |

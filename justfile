@@ -19,7 +19,7 @@ engine:
 
 # The plugin (LV2, CLAP, VST3, JACK standalone) into plugin/build/bin; it builds the engine library too
 [group('build')]
-plugin: dpf
+plugin: submodules
     [ -f plugin/build/CMakeCache.txt ] || cmake -S plugin -B plugin/build -DCMAKE_BUILD_TYPE=Release
     cmake --build plugin/build
 
@@ -28,11 +28,11 @@ plugin: dpf
 editor:
     cargo build --release --manifest-path editor/Cargo.toml
 
-# DPF (DISTRHO Plugin Framework, ISC license), a git submodule at plugin/dpf: fetched at the commit
-# this repository pins (a no-op when it is there)
+# What the plugin is built on, at the commits this repository pins (a no-op when they are there): the CLAP (MIT)
+# and LV2 (ISC) headers, clap-wrapper (MIT), the VST3 SDK (MIT), Apple's AudioUnitSDK (Apache 2.0)
 [group('build')]
-dpf:
-    git submodule update --init --recursive plugin/dpf
+submodules:
+    git submodule update --init plugin/third_party
 
 # ---------------------------------------------------------------- test
 
@@ -79,10 +79,16 @@ test-editor *args:
 test-engine *args:
     cargo nextest run --release --manifest-path engine/Cargo.toml {{args}}
 
-# The plugin's UI logic tests (builds the plugin first)
+# The plugin's UI logic tests, its DSP side's, then 0.6.0's sessions in today's plugins (builds the plugin first)
 [group('test')]
-test-plugin: plugin
+test-plugin: submodules
+    [ -f plugin/build/CMakeCache.txt ] || cmake -S plugin -B plugin/build -DCMAKE_BUILD_TYPE=Release
+    cmake plugin/build > /dev/null  # the hosts are found when it configures: a build older than their submodules has none
+    cmake --build plugin/build
+    cargo nextest run --release --manifest-path plugin/window/Cargo.toml
     plugin/build/ui_tests
+    plugin/build/dsp_tests
+    python3 plugin/tests/sessions/check.py
 
 # ---------------------------------------------------------------- run
 

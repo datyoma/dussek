@@ -1,23 +1,22 @@
 # The plugin
 
-A DPF wrapper (C++) around the engine's C interface: LV2, CLAP, VST3 and a JACK standalone, on
-macOS also an AudioUnit (AUv2, for Logic Pro and GarageBand). LV2 and the standalone are the main
-targets; all four are tested on Linux, Windows and macOS, the AudioUnit on macOS too. The macOS build is
+A C++ plugin around the engine's C interface, as LV2, CLAP, VST3 and a JACK standalone, on
+macOS also an AudioUnit (AUv2, for Logic Pro and GarageBand). The formats and the standalone are our own, the VST3 and the
+AudioUnit made from the CLAP; the window is drawn by egui. LV2 and the standalone are the main
+targets; all four are tested on Linux, Windows and macOS, the AudioUnit on macOS too (the new window there by hand three times). The macOS build is
 universal (Apple silicon and Intel): CI runs its UI tests on both chips (Intel under Rosetta) and
 the AudioUnits through Apple's `auval`. The brass are
 a second plugin's, built from the same sources and shipped in the same release as a preview: [Weidinger](brass.md).
 
 Where a host offers LV2 or CLAP, use them: the VST3 is kept for hosts that load nothing else.
 In VST3 the shipped presets are missing from the host's own preset menu (the plugin's Preset menu
-has them), a host's generic controls list 2080 hidden MIDI parameters before the plugin's own (a
-VST3 receives MIDI controllers, the sustain pedal among them, only as parameters), and the
-Analysis and Visualization panels work only in hosts that pass the plugin's output values on to
-its editor. All three come from DPF, the framework the plugin is built on.
+has them), and there are 2080 more parameters, one for each MIDI controller on each channel: a VST3
+receives controllers, the sustain pedal among them, only as parameters. They are marked hidden, but a host may list them.
 
 ## Building and running
 
 ```sh
-just plugin        # DPF (a git submodule, plugin/dpf) at its pinned commit; cmake into plugin/build (builds the engine too)
+just plugin        # its libraries (git submodules) at their pinned commits; cmake into plugin/build (builds the engine too)
 just install       # links (Dussek and Weidinger): ~/.lv2, ~/.clap, ~/.vst3; instruments/ into ~/.local/share/dussek
 just uninstall     # removes those links
 just standalone    # the JACK standalone under PipeWire (--weidinger: Weidinger's)
@@ -28,6 +27,18 @@ just standalone    # the JACK standalone under PipeWire (--weidinger: Weidinger'
 On macOS the build needs Rust's two Apple targets (`rustup target add aarch64-apple-darwin
 x86_64-apple-darwin`): the engine is built once per chip and joined by `lipo`. One chip's build is
 quicker: `cmake -S plugin -B plugin/build -DCMAKE_OSX_ARCHITECTURES=arm64`.
+
+The releases have a build for Linux on 64-bit ARM, such as a Raspberry Pi with a 64-bit system; built there, `just plugin` is the same.
+On Linux the window needs OpenGL 2.1, which every Pi's driver has.
+
+Two CMake options serve a device without a screen, or another computer that builds for it:
+
+- `-DPE_UI=OFF` builds both plugins without their window. A host shows its own controls.
+- `-DPE_RUST_TARGET=<triple>` (Linux and Windows) builds the engine for another target, for example
+  `aarch64-unknown-linux-gnu`. It needs that Rust target (`rustup target add`), and for the C++ side a
+  cross compiler, which CMake is told about as usual (`CMAKE_TOOLCHAIN_FILE`). The LV2 build runs a
+  program it has just built to write the plugin's description, so it also needs an emulator
+  (`CMAKE_CROSSCOMPILING_EMULATOR`, e.g. `qemu-aarch64`).
 
 `just standalone` (`plugin/tools/run-standalone.sh`) runs the JACK standalone as a desktop app,
 through `pw-jack`:
@@ -41,12 +52,12 @@ through `pw-jack`:
 - Keyboards are not linked: connect them in a patchbay.
 
 Without the script: `plugin/build/bin/dussek` (or the installed `dussek`). On Linux the standalone
-links its outputs itself when nothing else does: half a second after its ports appear, still
+links its outputs itself when nothing else does: half a second after it starts, still
 unlinked, they go to the first playback device JACK lists (under PipeWire the default output, under
 JACK `system:playback_1` and `_2`; a mono device takes both). A session manager or your own routing
 that links them first wins; `DUSSEK_AUTOCONNECT=0` turns it off.
 
-Without a JACK server the standalone plays on its own audio (DPF's fallback: CoreAudio on macOS,
+Without a JACK server the standalone plays on the system's own audio (CoreAudio on macOS,
 WASAPI, ASIO, or DirectSound on Windows, PulseAudio or ALSA on Linux) to the chosen output. It opens
 every MIDI input present at start; the MIDI tab then has an **Audio and MIDI** section: **Audio engine**
 (WASAPI, ASIO, DirectSound on Windows), **Audio device** (and **ASIO control panel…** when ASIO is
@@ -66,7 +77,9 @@ The plugin lists every instrument directory it finds in these paths:
 1. `$DUSSEK_INSTRUMENTS`;
 2. the bundle's resources;
 3. the standalone's own folder's `instruments` (an unpacked archive plays without installing; on
-   macOS the folder holding `Dussek.app`), only when the running program is the standalone;
+   macOS the folder holding `Dussek.app`), only when the running program is the standalone; and
+   the `instruments` beside the plugin itself: the portable archive's folder, unpacked where a
+   host looks, is all a plugin needs;
 4. the system folder's `instruments`, where an installer puts them for every user: on Linux
    each entry of `$XDG_DATA_DIRS` + `/dussek`, then `/usr/local/share/dussek` and
    `/usr/share/dussek` where the list leaves them out, on macOS
@@ -122,7 +135,8 @@ is the platform's own: on Linux `$XDG_DATA_HOME/dussek`, else `~/.local/share/du
 
 ## The window
 
-The UI is NanoVG and scalable: the host's HiDPI factor × a zoom of 100–400 %.
+The window opens at 1024 × 700 points and is scalable: the host's or the display's HiDPI factor × a zoom of 100–400 %.
+On Linux it needs OpenGL.
 
 - **The header**:
   - the instrument menu: a menu of groups (grand pianos, upright pianos, rolled pianos,
@@ -130,8 +144,8 @@ The UI is NanoVG and scalable: the host's HiDPI factor × a zoom of 100–400 %.
     names), each opening its instruments beside it, by name. A list longer than the window is cut
     to it and scrolls (the wheel, or its bar at the right edge), opened at the chosen instrument;
     every list does the same (Mallet, the MIDI learn menus, …);
-  - the stops, the motor, the sustain latch and Volume. They go on two rows where one leaves
-    Volume too little room, or the toggles less than their labels;
+  - the stops, the motor, the sustain latch and Volume. They go on further rows where one is
+    too short;
   - **Panic**;
   - the **⋯** menu.
 - **The microphone drawing**, from above and from the front:
@@ -145,10 +159,10 @@ The UI is NanoVG and scalable: the host's HiDPI factor × a zoom of 100–400 %.
   partners), and a saved choice comes back with an instrument it applies to. Only the controls
   that act on the instrument, at its microphone position and with its preparation, are shown
   (`engine/tests/no_effect.rs`).
-- **Layout**: wide windows put the drawing beside the panel and flow the panel into up to three
-  columns. Narrow ones show one column, with the drawing in the Mics tab.
+- **Layout**: from 760 points of width on the drawing stands beside the tabs, whose rows go into two columns where there
+  is room. Narrower windows show the drawing in the Mics tab.
 - **The bottom**: three toggles. **Keyboard** opens the player strip (keys to play with the mouse,
-  the pedals); **Analysis** and **Visualization** open their panel above it, one at a time, with or
+  the pedals; its height follows the window's width, so the keys keep their shape, up to 16 % of the window's height); **Analysis** and **Visualization** open their panel above it, one at a time, with or
   without the strip:
   - **Analysis**: a spectrogram of the output with the engine's partials, or the partials as bars
     over their keys;
@@ -164,9 +178,8 @@ The UI is NanoVG and scalable: the host's HiDPI factor × a zoom of 100–400 %.
   The AudioUnit leaves a 24-point footer below these controls. GarageBand owns a resize target over
   the bottom center of its AudioUnit view; the footer keeps the keyboard above that target.
 
-  Both panels read what the sound side shares with the window. In VST3 that needs a host that
-  passes the plugin's output values on to its editor (DPF runs the two as separate objects); where
-  the host does not, the panels stay empty and the sound is unaffected.
+  Both panels read what the sound side shares with the window. In LV2 that goes through the host; where it passes
+  nothing on, the panels stay empty and the sound is unaffected.
 - **"updating…"**, in the bottom bar beside its tabs, shows while a change is still being built
   into the instrument; until it goes, the previous setting plays. It shows once the work has taken
   0.2 s and stays at least 0.5 s, so the quick rebuilds (the tuning, the condition, the
@@ -175,8 +188,7 @@ The UI is NanoVG and scalable: the host's HiDPI factor × a zoom of 100–400 %.
   measures a hammer piano's loudness again: Hammer hardness, Bass hardness, Mid hardness and the felt (about 1 s, 2 s the first
   time on an instrument), and another instrument or point while either is changed (about 2 s more,
   the quick build playing meanwhile). The Felt tab's "measuring…" and the Morph tab's "building…" say the same where the
-  change was made. With the keyboard open, a window under 487 px has no room for it beside
-  Visualization.
+  change was made. A narrow window has no room for it.
 
 Using the controls:
 
@@ -184,6 +196,8 @@ Using the controls:
 - Drag a slider (Shift: finer); double-click it for the default; click the value to type it.
 - Right-click a control to tie it to a MIDI CC (MIDI learn, below).
 - Resting the pointer on a control shows what it does.
+- By keyboard: Tab goes through the controls, the arrow keys move a slider (Shift: finer; Page Up and Down: a tenth, Home and End: its ends) and choose in a closed menu (Up, Down), Enter opens or presses, Tab closes an open list and goes on. On Windows a host whose Tab goes through its own controls (REAPER) leads into the window and out of it. After a click the keys are the host's again (its Space plays), also once a value is typed. A screen reader
+  finds every control under its name with its value (tried with Linux' accessibility bus, with NVDA on Windows, and in part with VoiceOver on macOS).
 
 The header's buttons:
 
@@ -210,11 +224,11 @@ The header's buttons:
     tab's Detail stays too, with Reset and with every preset.
 
 The selected tab, the zoom and the bottom's panel are saved with the session. The zoom last picked
-is kept for the next window (`window.txt` in the config folder, beside the MIDI map; the standalone
-also saves its window size and position, centered on screen on first launch). The standalone saves
+is kept for the next window, a plugin's too until it has a zoom of its own (`window.txt` in the config folder, beside the MIDI map; the standalone
+also saves its window's size, for the screen's scale, and position, centered on screen on first launch). The standalone saves
 its last session (`session.txt` in the config folder, `weidinger-session.txt` for Weidinger:
 instrument, parameters, sound states and UI state) and restores it on launch.
-`plugin/build/ui_tests` tests the UI's logic without a window. The
+`plugin/build/ui_tests` tests the UI's logic without a window, `plugin/window`'s tests the drawing without a display. The
 parameter table only grows from release to release ([compatibility.md](compatibility.md)).
 
 ## The header's controls
@@ -675,8 +689,8 @@ fortissimo bass note gets about 3–5 dB louder.
 | Bolt on the strings | its mass and position: a point mass that lowers each partial by where it sits. Compiled like the tuning, so a change rebuilds the engine |
 | Paper on the strings | how much it buzzes |
 
-**CPU load**: **Detail** makes the sound cheaper to compute, for a slower device (a Raspberry Pi, a phone). Its
-zones:
+**CPU load**: **Detail** makes the sound cheaper to compute, for a slower device (a Raspberry Pi, a phone). Leave it
+at 100 % unless the sound crackles. Its zones:
 
 | Zone | Slider | What runs |
 |---|---|---|
@@ -704,7 +718,8 @@ highest frequencies: PipeWire resamples by itself. @datyoma plays on a Raspberry
 the Recording position and 50 % Detail, or 36000 Hz at 25 %.
 
 Detail belongs to the device, not the sound: presets and Reset leave it alone, a
-session keeps it. (An LV2 host's own preset menu writes every control, Detail at 100 % too.)
+session keeps it. While it is under 100 %, the bar at the bottom shows it on every tab ("Detail 40 % · Simple"; a click
+opens its row), so that a plainer sound does not go unnoticed. Hosts cannot automate it; MIDI learn ties it. (An LV2 host's own preset menu writes every control, Detail at 100 % too.)
 
 ## MIDI
 
@@ -730,7 +745,7 @@ The player strip has the pedal levers that act on the instrument: soft on the pi
 and sustain where some note has a damper, from left to right; none on the marimba and its kin. The
 keys, Visualization and Analysis' partials take the width the others leave. The levers spring back
 when released and follow the MIDI pedals.
-Keys beyond the instrument's recorded range are tinted amber on the strip (extrapolated by the
+Keys beyond the instrument's recorded range are a little dimmer on the strip (extrapolated by the
 model). The harpsichords' strip has dark naturals and light sharps, as many harpsichords do.
 
 The instrument loads in a worker thread. The instruments play at one loudness: a phrase in each
@@ -809,7 +824,7 @@ The last tab says what plays:
 - **The plugin**: its name and version, the commit it was built from (`git describe --always
   --dirty` at build time, "unknown" when built from a source tarball) and its license
   (AGPL-3.0-or-later, `LICENSE`).
-- **The project's link**, with **Copy link** (the plugin opens no browser: DPF has no portable way
+- **The project's link**, with **Copy link** (the plugin opens no browser: there is no portable way
   to, so the link goes to the clipboard).
 - **The instrument**: its name, its folder and its `LICENSE.md` (every export carries one; an
   instrument opened from a folder elsewhere has it in that folder). The Markdown shows as plain
@@ -818,7 +833,13 @@ The last tab says what plays:
 
 ## For tests
 
-`plugin/tools/lv2render.c` is an offline LV2 host for tests. It reads MIDI from a text file and
-uses random block sizes, with timed parameter changes (`@t symbol=value`, `LV2RENDER_PACE`). The
+`plugin/tools/lv2render.c` is an offline LV2 host for tests, `claphost.cpp` a CLAP one and `vst3host.cpp` a VST3 one.
+They read MIDI from a text file, with timed parameter changes (`@t symbol=value`; for CLAP and VST3 the
+parameter's ID), and load and save a session; the LV2 one has random block sizes too. Two runs with the same time
+to load (`--settle`) give the same file. `austate.cpp` (macOS) loads and saves
+an installed AudioUnit's session and chooses its factory presets. `claphost --describe` lists all a host can ask of the CLAP, `--hostile` treats it as a
+careless host would, and `--window` (X11) opens, clicks, resizes and closes its window; `lv2host.cpp` does the last two to the LV2,
+`vst3host` to the VST3 (`--beside` runs two plugins in one process, `--no-input` leaves the input bus out).
+A cross build leaves the hosts out (`-DPE_TEST_HOSTS=OFF`). The
 plugin matches the engine's own render bit for bit, up to float32 FFT rounding when the pre-roll
 shifts the block grid.

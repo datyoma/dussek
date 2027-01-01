@@ -27,13 +27,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - name: System packages (DPF's, the editor's audio)
+      - name: System packages (the plugin's, the editor's audio)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config \
-            libgl-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libdbus-1-dev \
-            libjack-jackd2-dev libasound2-dev libpulse-dev locales
+            libasound2-dev libpulse-dev liblilv-dev locales libx11-dev
+          # libx11-dev: the test hosts' windows; the plugins need none
           # a comma-decimal locale: the UI state's and the presets' numbers are tested under it
           sudo locale-gen de_DE.UTF-8
       - uses: dtolnay/rust-toolchain@stable
@@ -54,6 +54,15 @@ jobs:
         run: just build
       - name: The plugin's UI tests
         run: just test-plugin
+      # the runner has no EGL: the windows above came through GLX; players' systems have EGL
+      - name: The sessions and windows again, through EGL
+        run: |
+          sudo apt-get install -y --no-install-recommends libegl1
+          python3 plugin/tests/sessions/check.py
+      - name: The windows with a Raspberry Pi's OpenGL (a Pi 3 has 2.1, a Pi 4 and 5 3.1)
+        run: |
+          MESA_GL_VERSION_OVERRIDE=2.1 MESA_GLSL_VERSION_OVERRIDE=120 python3 plugin/tests/sessions/check.py
+          MESA_GL_VERSION_OVERRIDE=3.1 MESA_GLSL_VERSION_OVERRIDE=140 python3 plugin/tests/sessions/check.py
       - name: The standalone renders as midi2wav does
         run: |
           plugin/build/bin/dussek render instruments/grand_a albums/demos/midi/03-glass-rain.mid render.wav --tail 1

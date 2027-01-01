@@ -273,12 +273,13 @@ ParamInfo make(uint32_t i)
                         "The left end is off: every key strikes.";
         p.integer = true;
         break;
-    case kDetail: set("Detail", "detail", "%", 100, 0, 100);
-        p.description = "Less CPU for a slower device. Full (100 %) plays everything; Light (to 50 %) leaves out the "
+    case kDetail: set("Detail", "detail", "%", 100, 0, 100); p.automatable = false;
+        p.description = "Leave this at 100 % unless the sound crackles: lower settings sound plainer. Less CPU for a "
+                        "slower device. Full (100 %) plays everything; Light (to 50 %) leaves out the "
                         "quietest partials and those louder notes cover, a third of the load in dense playing; "
                         "Simple (below) is audibly plainer: a duller top and less ringing along, down to under "
                         "half the load. It belongs to the device, not the "
-                        "sound: presets and Reset leave it alone.";
+                        "sound: presets and Reset leave it alone. Below 100 % the bar at the bottom shows it.";
         p.integer = true;
         break;
     case kRenderThreads: set("Render threads", "render_threads", nullptr, 1, 1, 8);
@@ -490,10 +491,7 @@ const char* const kMalletNumbers[kMalletCount] = { "1", "2", "3", "4", "5", "6",
 
 /// the Instrument menu's row (kInstrumentRow): no parameter
 const ParamInfo kInstrumentInfo { "Instrument", "instrument", nullptr,
-    "The instrument, by group: every instrument found in the search paths ($DUSSEK_INSTRUMENTS, the "
-    "bundle's own, ~/.local/share/dussek/instruments, then .../snapshots for git snapshots), each modeled "
-    "from its own recordings. "
-    "Switching loads it (a moment).",
+    "The instrument, by group, each modeled from its own recordings. Switching loads it (a moment).",
     0, 0, 0, false, true, false, kGroupInstrument };
 
 /// the Preset rows (kMicPresetRow, kPresetRow): no parameters

@@ -52,7 +52,7 @@ std::vector<std::string> sandboxDataDirs(const std::function<const char*(const c
 std::vector<std::string> sandboxDataDirs();
 
 /// The standalone's executable, for Copy CLI's command line: `self` the running binary
-/// (DPF's getBinaryFilename) and whether it is the standalone; in a plugin, the standalone next to its
+/// (its own path) and whether it is the standalone; in a plugin, the standalone next to its
 /// bundle (links resolved: `just install` links the bundles to plugin/build/bin), up to four folders
 /// up (VST3's Contents/<arch>, a macOS bundle's Contents/MacOS), then in `installed` (the folders an
 /// installer puts it in: installedProgramDirs), then in the folders of `path` (the PATH variable;
@@ -66,6 +66,11 @@ std::string executablePath();
 /// an unpacked archive's folder, when `exe` is a standalone (named dussek or weidinger, .exe on Windows, any
 /// case; on macOS inside Dussek.app/Contents/MacOS: the folder holding the app); empty for any other
 /// program (a host running the plugin). Splits at `/` and `\`.
+/// the folder that holds the plugin's file or its bundle (dussek.vst3/Contents/x86_64-win/dussek.vst3): an archive unpacked
+/// where a host looks has the instruments there
+std::string besidePlugin(const std::string& file);
+/// the file this code is in, empty if unknown
+std::string thisFile();
 std::string portableFolder(const std::string& exe);
 
 /// where the installers put the standalone: Windows %PROGRAMFILES%\Dussek, macOS /Applications
