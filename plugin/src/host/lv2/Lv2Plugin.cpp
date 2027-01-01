@@ -84,7 +84,7 @@ public:
         else if (port - kParams < fControls.size())
             fControls[port - kParams] = (float*)to;
     }
-    void activate() { fPlugin->activate(); }
+    void activate();
     void run(uint32_t frames);
 
     LV2_State_Status save(LV2_State_Store_Function store, LV2_State_Handle to, const LV2_Feature* const* features) const;
@@ -112,6 +112,7 @@ private:
     void postStates();
 
     // ---- the audio thread's
+    void syncControls();
     void takeEvents(uint32_t frames);
     void takeAtom(const LV2_Atom& a, uint32_t frame);
     void sendStates(uint32_t room);
@@ -222,6 +223,23 @@ void Lv2Plugin::takeEvents(uint32_t frames)
         takeAtom(e->body, (uint32_t)std::clamp<int64_t>(e->time.frames, 0, frames != 0 ? frames - 1 : 0));
 }
 
+void Lv2Plugin::activate()
+{
+    // Hosts write their initial control-port values before activating; deliver them
+    // before the plugin can start an engine build from its own defaults.
+    syncControls();
+    fPlugin->activate();
+}
+
+void Lv2Plugin::syncControls()
+{
+    for (uint32_t i = 0; i < fControls.size(); ++i)
+        if (const float* const c = fControls[i]; c != nullptr && !fOutput[i] && *c != fLast[i] && std::isfinite(*c)) {
+            fLast[i] = *c;
+            fPlugin->setParameter(i, *c);
+        }
+}
+
 void Lv2Plugin::run(uint32_t frames)
 {
     // until it is written the port says how much it takes; a host may give both ports one buffer
@@ -231,11 +249,7 @@ void Lv2Plugin::run(uint32_t frames)
         const LV2_Atom all = { 0, fUrids.keyValue };
         fStatesAsked = fWorker.schedule_work(fWorker.handle, sizeof(all), &all) != LV2_WORKER_SUCCESS; // else again in the next block
     }
-    for (uint32_t i = 0; i < fControls.size(); ++i)
-        if (const float* const c = fControls[i]; c != nullptr && !fOutput[i] && *c != fLast[i] && std::isfinite(*c)) {
-            fLast[i] = *c;
-            fPlugin->setParameter(i, *c);
-        }
+    syncControls();
 
     if (frames != 0 && std::all_of(fAudio.begin(), fAudio.end(), [](const float* b) { return b != nullptr; })) {
         const float* in[PE_PLUGIN_NUM_INPUTS + 1] = {};
