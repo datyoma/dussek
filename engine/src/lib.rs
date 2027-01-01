@@ -6,6 +6,7 @@
 
 pub mod board_bass;
 pub mod brass;
+pub mod burst_cache;
 pub mod convolution;
 pub mod engine;
 pub mod felt;

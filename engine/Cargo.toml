@@ -13,6 +13,7 @@ clap = { version = "4", features = ["derive", "wrap_help"] }
 core_affinity = "0.8.3"
 hound = "3.5.1"
 midly = "0.5.3"
+postcard = { version = "=2.0.0-rc.6", features = ["alloc"] }
 realfft = "3.5.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }

@@ -223,6 +223,7 @@ dependencies = [
  "core_affinity",
  "hound",
  "midly",
+ "postcard",
  "realfft",
  "serde",
  "serde_json",
@@ -384,6 +385,22 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "postcard"
+version = "2.0.0-rc.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df8fe7906c91885e7f5805d2e9ea7f2f426ef657cfeb767fefa821cb2cc8dd02"
+dependencies = [
+ "postcard-core",
+ "serde_core",
+]
+
+[[package]]
+name = "postcard-core"
+version = "1.0.0-rc.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5976b46e0b6280ab76dfe4d6c4035a736ce9177991208e78d9aa9da49abab624"
 
 [[package]]
 name = "primal-check"

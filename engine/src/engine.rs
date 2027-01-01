@@ -690,6 +690,8 @@ pub struct RadiationCache {
     setups: Vec<((String, f64, Setup), Responses)>,
     /// the audio input's response (`input_response`), by instrument and rate
     input: Option<((String, f64), Vec<f32>)>,
+    /// noise bursts at engine rate, by (instrument content, output-rate bits)
+    bursts: Vec<((u64, u64), crate::burst_cache::BurstSet)>,
     /// the responses computed so far (a miss)
     builds: usize,
 }
@@ -1150,9 +1152,7 @@ fn cut(irs: &[Vec<f32>], limit: usize) -> std::borrow::Cow<'_, [Vec<f32>]> {
     }
 }
 
-/// A channel-major stereo burst at the engine rate: at the instrument's own, the instrument's,
-/// shared (every engine built copied every note's: 42 MB a build, which a felt's measurement made
-/// 704 times beside the audio thread).
+/// A channel-major stereo burst resampled to the engine rate: at the instrument's own, shared.
 fn burst_at(b: &Arc<[f32]>, from: f64, to: f64) -> Arc<[f32]> {
     if from.round() == to.round() {
         return Arc::clone(b);
@@ -1160,6 +1160,16 @@ fn burst_at(b: &Arc<[f32]>, from: f64, to: f64) -> Arc<[f32]> {
     let n = b.len() / 2;
     let (l, r) = (resample(&b[..n], from, to), resample(&b[n..], from, to));
     l.into_iter().chain(r).collect()
+}
+
+/// Resample a complete reference-rate burst set to the engine rate.
+fn resample_bursts(set: &crate::burst_cache::BurstSet, from: f64, to: f64) -> crate::burst_cache::BurstSet {
+    crate::burst_cache::BurstSet {
+        knock: set.knock.iter().map(|b| b.as_ref().map(|b| burst_at(b, from, to))).collect(),
+        release: set.release.iter().map(|b| burst_at(b, from, to)).collect(),
+        pedal_down: set.pedal_down.iter().map(|b| burst_at(b, from, to)).collect(),
+        pedal_up: set.pedal_up.iter().map(|b| burst_at(b, from, to)).collect(),
+    }
 }
 
 /// the visualization's displacement of a bar struck at its reference dynamic (m)
@@ -1317,8 +1327,6 @@ impl Engine {
                 v
             })
             .collect();
-        let knock = inst.notes.iter().map(|n| n.knock.as_ref().map(|k| burst_at(&k.burst, rsr, sr))).collect();
-        let release = inst.notes.iter().map(|n| burst_at(&n.release.burst, rsr, sr)).collect();
         // thump levels: the takes' peaks re the median mf note peak (as the release noise)
         let mf = if inst.notes.is_empty() {
             1.0 // a brass export: no notes, no pedal
@@ -1327,11 +1335,43 @@ impl Engine {
             v.sort_by(f64::total_cmp);
             v[v.len() / 2]
         };
-        let thumps = |takes: &[crate::instrument::Thump]| -> Vec<(Arc<[f32]>, f32)> {
-            takes.iter().map(|t| (burst_at(&t.burst, rsr, sr), (mf * 10f64.powf(t.ratio_db / 20.0)) as f32)).collect()
+        let burst_key = (inst.content, sr.to_bits());
+        let bursts = if !inst.has_bursts() {
+            crate::burst_cache::BurstSet::default()
+        } else if let Some((_, set)) = cache.bursts.iter().find(|(k, _)| *k == burst_key) {
+            set.clone()
+        } else {
+            let loaded = crate::burst_cache::load(&inst.profile, inst.content, sr)
+                .filter(|set| inst.bursts_match(set));
+            let set = match loaded {
+                Some(set) => set,
+                None => {
+                    let raw = inst.raw_bursts();
+                    let set = if rsr.round() == sr.round() { raw } else { resample_bursts(&raw, rsr, sr) };
+                    crate::burst_cache::save(&inst.profile, inst.content, sr, &set);
+                    set
+                }
+            };
+            cache.bursts.insert(0, (burst_key, set.clone()));
+            cache.bursts.truncate(4);
+            set
+        };
+        let knock: Vec<Option<Arc<[f32]>>> = inst
+            .notes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| n.knock.as_ref().and_then(|_| bursts.knock.get(i).cloned().flatten()))
+            .collect();
+        let release = bursts.release.clone();
+        let thumps = |takes: &[crate::instrument::Thump], bursts: &[Arc<[f32]>]| -> Vec<(Arc<[f32]>, f32)> {
+            takes
+                .iter()
+                .zip(bursts)
+                .map(|(t, b)| (b.clone(), (mf * 10f64.powf(t.ratio_db / 20.0)) as f32))
+                .collect()
         };
         let (thumps_down, thumps_up) = match &inst.pedal {
-            Some(p) => (thumps(&p.down), thumps(&p.up)),
+            Some(p) => (thumps(&p.down, &bursts.pedal_down), thumps(&p.up, &bursts.pedal_up)),
             None => (Vec::new(), Vec::new()),
         };
         let inst_voices = voices.len();

@@ -599,11 +599,10 @@ struct RawInstrument {
     brass: Option<crate::brass::tables::RawBrass>,
 }
 
-/// One pedal-noise take: burst (reference rate, channel-major stereo, peak 1) and its
-/// peak level re the median mf note peak (dB).
+/// One pedal-noise take: its peak level re the median mf note peak (dB). The burst itself is
+/// synthesized by the instrument's `BurstPlan` at the reference rate.
 #[derive(Clone)]
 pub struct Thump {
-    pub burst: std::sync::Arc<[f32]>,
     pub ratio_db: f64,
 }
 
@@ -625,14 +624,10 @@ pub struct Pedal {
 #[derive(Clone)]
 pub struct Knock {
     pub knee: f64,
-    /// unit burst at the reference rate, channel-major (2 × n); shared by the engines built from it
-    pub burst: std::sync::Arc<[f32]>,
 }
 
 #[derive(Clone)]
 pub struct Release {
-    /// unit burst at the reference rate, channel-major (2 × n); shared by the engines built from it
-    pub burst: std::sync::Arc<[f32]>,
     /// radiated peak of the note at the pp/mf/ff speeds
     pub peak: [f64; 3],
     /// (ln speed, dB re the note's peak)
@@ -776,6 +771,10 @@ pub struct Instrument {
     pub register_stops: Vec<u8>,
     /// registers ≥ 1: the globals with the register's own correction
     extra_globals: Vec<Globals>,
+    /// how to synthesize the reference-rate noise bursts (on first miss or non-cached rate)
+    burst_plan: std::sync::Arc<BurstPlan>,
+    /// the reference-rate bursts once synthesized, shared by clones of the instrument
+    raw_bursts_cache: std::sync::Arc<std::sync::OnceLock<crate::burst_cache::BurstSet>>,
 }
 
 fn correction(d: &Data, c: &RawCorrection) -> Result<Correction, Error> {
@@ -1176,6 +1175,124 @@ fn register_stops(raw: &RawInstrument) -> Result<Vec<u8>, Error> {
     Ok(stops)
 }
 
+/// How to synthesize the reference-rate noise bursts. The raw bursts are kept only in memory
+/// (`Instrument::raw_bursts_cache`); the persistent cache stores the final engine-rate set.
+struct BurstPlan {
+    mic_spacing: f64,
+    reference_sr: f64,
+    knock: Option<BurstKnockPlan>,
+    release: BurstReleasePlan,
+    notes: Vec<BurstNotePlan>,
+    pedal: Option<BurstPedalPlan>,
+}
+
+struct BurstKnockPlan {
+    decay_s: f64,
+    cutoff_hz: f64,
+    rise_s: f64,
+}
+
+struct BurstReleasePlan {
+    bands_hz: Vec<f64>,
+    length_s: f64,
+    rise_s: f64,
+}
+
+struct BurstNotePlan {
+    note: u8,
+    register: u8,
+    knock: bool,
+    impacts: Vec<[f64; 3]>,
+    band_db: Vec<f64>,
+}
+
+struct BurstPedalPlan {
+    length_s: f64,
+    bands_hz: Vec<f64>,
+    down: Vec<BurstThumpPlan>,
+    up: Vec<BurstThumpPlan>,
+}
+
+struct BurstThumpPlan {
+    seed: u64,
+    impacts: Vec<[f64; 3]>,
+    band_db: Vec<f64>,
+}
+
+impl BurstPlan {
+    fn is_empty(&self) -> bool {
+        self.notes.is_empty() && self.pedal.as_ref().is_none_or(|p| p.down.is_empty() && p.up.is_empty())
+    }
+
+    fn matches(&self, set: &crate::burst_cache::BurstSet) -> bool {
+        let n = self.notes.len();
+        if set.knock.len() != n || set.release.len() != n {
+            return false;
+        }
+        if set.knock.iter().zip(&self.notes).any(|(b, note)| b.is_some() != note.knock) {
+            return false;
+        }
+        match &self.pedal {
+            Some(p) => set.pedal_down.len() == p.down.len() && set.pedal_up.len() == p.up.len(),
+            None => set.pedal_down.is_empty() && set.pedal_up.is_empty(),
+        }
+    }
+
+    fn synthesize(&self) -> crate::burst_cache::BurstSet {
+        use std::sync::Arc;
+
+        let n = self.notes.len();
+        let mut knock: Vec<Option<Arc<[f32]>>> = vec![None; n];
+        let mut release: Vec<Option<Arc<[f32]>>> = (0..n).map(|_| None).collect();
+        let threads = crate::threads::build_threads().max(1);
+        let per = n.div_ceil(threads).max(1);
+        if n > 0 {
+            let mut knock_chunks = knock.chunks_mut(per);
+            let mut release_chunks = release.chunks_mut(per);
+            let (sp, rsr) = (self.mic_spacing, self.reference_sr);
+            let (knock_params, release_params) = (&self.knock, &self.release);
+            std::thread::scope(|scope| {
+                let mut start = 0;
+                while let (Some(kc), Some(rc)) = (knock_chunks.next(), release_chunks.next()) {
+                    let len = kc.len();
+                    let notes = &self.notes[start..start + len];
+                    scope.spawn(move || {
+                        for ((k_slot, r_slot), note) in kc.iter_mut().zip(rc.iter_mut()).zip(notes) {
+                            if note.knock {
+                                if let Some(kp) = knock_params {
+                                    *k_slot = Some(noise::knock_burst(note.note, kp.decay_s, kp.cutoff_hz, kp.rise_s, sp, rsr).into());
+                                }
+                            }
+                            // a seed per register (register 0: as before)
+                            let seed = 5000 + note.note as u64 + 1000 * note.register as u64;
+                            *r_slot = Some(
+                                noise::noise_burst(seed, &note.impacts, &note.band_db, &release_params.bands_hz, release_params.length_s, release_params.rise_s, sp, rsr).into(),
+                            );
+                        }
+                    });
+                    start += len;
+                }
+            });
+        }
+        let release: Vec<Arc<[f32]>> = release.into_iter().map(|b| b.expect("release burst synthesized")).collect();
+        let (pedal_down, pedal_up) = match &self.pedal {
+            Some(p) => {
+                let thumps = |takes: &[BurstThumpPlan]| -> Vec<Arc<[f32]>> {
+                    takes
+                        .iter()
+                        .map(|t| {
+                            noise::noise_burst(t.seed, &t.impacts, &t.band_db, &p.bands_hz, p.length_s, self.release.rise_s, self.mic_spacing, self.reference_sr).into()
+                        })
+                        .collect()
+                };
+                (thumps(&p.down), thumps(&p.up))
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        crate::burst_cache::BurstSet { knock, release, pedal_down, pedal_up }
+    }
+}
+
 /// The instrument from its decoded files: the notes' physics, the noise bursts and the room
 /// synthesized.
 fn build(dec: Decoded) -> Result<Instrument, Error> {
@@ -1313,13 +1430,12 @@ fn build(dec: Decoded) -> Result<Instrument, Error> {
             level_db: n.level_db.iter().map(|t| t.map(|v| if v.is_finite() { v.clamp(-48.0, 48.0) } else { 0.0 })).collect(),
             spec,
             phys: Physics::default(),
-            // noise bursts: synthesized below, in parallel
+            // noise bursts are synthesized lazily from the plan below
             knock: match (&n.knock, &raw.knock) {
-                (Some(k), Some(_)) => Some(Knock { knee: k.knee, burst: std::sync::Arc::from([]) }),
+                (Some(k), Some(_)) => Some(Knock { knee: k.knee }),
                 _ => None,
             },
             release: Release {
-                burst: std::sync::Arc::from([]),
                 peak: n.release.peak,
                 ratio_db: n.release.ratio_db.clone(),
             },
@@ -1376,46 +1492,58 @@ fn build(dec: Decoded) -> Result<Instrument, Error> {
     }
     let register_names = regs.iter().map(|(name, _, _)| name.to_string()).collect();
     let (sp, rsr) = (raw.mic_spacing, raw.reference_sr);
-    let threads = crate::threads::build_threads();
-    let per = notes.len().div_ceil(threads).max(1); // a brass export: none
-    let (rad_v, rad_h) = std::thread::scope(|scope| {
-        for (chunk, raws) in notes.chunks_mut(per).zip(raw_notes.chunks(per)) {
-            let (kp, rp) = (&raw.knock, &raw.release);
-            scope.spawn(move || {
-                for (n, (_, rn)) in chunk.iter_mut().zip(raws) {
-                    if let (Some(k), Some(kp)) = (n.knock.as_mut(), kp) {
-                        k.burst = noise::knock_burst(n.note, kp.decay_s, kp.cutoff_hz, kp.rise_s, sp, rsr).into();
-                    }
-                    let r = &rn.release;
-                    // a seed per register (register 0: as before)
-                    let seed = 5000 + n.note as u64 + 1000 * n.register as u64;
-                    n.release.burst =
-                        noise::noise_burst(seed, &r.impacts, &r.band_db, &rp.bands_hz, rp.length_s, rp.rise_s, sp, rsr).into();
+    let burst_plan = BurstPlan {
+        mic_spacing: sp,
+        reference_sr: rsr,
+        knock: raw.knock.as_ref().map(|k| BurstKnockPlan { decay_s: k.decay_s, cutoff_hz: k.cutoff_hz, rise_s: k.rise_s }),
+        release: BurstReleasePlan {
+            bands_hz: raw.release.bands_hz.clone(),
+            length_s: raw.release.length_s,
+            rise_s: raw.release.rise_s,
+        },
+        notes: notes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let rn = raw_notes[i].1;
+                BurstNotePlan {
+                    note: n.note,
+                    register: n.register,
+                    knock: n.knock.is_some(),
+                    impacts: rn.release.impacts.clone(),
+                    band_db: rn.release.band_db.clone(),
                 }
-            });
-        }
+            })
+            .collect(),
+        pedal: raw.pedal.as_ref().map(|p| BurstPedalPlan {
+            length_s: p.length_s,
+            bands_hz: p.bands_hz.clone(),
+            down: p
+                .down
+                .iter()
+                .map(|t| BurstThumpPlan { seed: t.seed, impacts: t.impacts.clone(), band_db: t.band_db.clone() })
+                .collect(),
+            up: p
+                .up
+                .iter()
+                .map(|t| BurstThumpPlan { seed: t.seed, impacts: t.impacts.clone(), band_db: t.band_db.clone() })
+                .collect(),
+        }),
+    };
+    let (rad_v, rad_h) = std::thread::scope(|scope| {
         let rad = &raw.radiation;
         let h = scope.spawn(|| parts(&d, &rad.h, &rad.room, sp, rsr));
         let v = parts(&d, &rad.v, &rad.room, sp, rsr);
         (v, h.join().unwrap_or_else(|_| Err(err("room synthesis failed"))))
     });
-    let thumps = |takes: &[RawThump], p: &RawPedal| -> Vec<Thump> {
-        takes
-            .iter()
-            .map(|t| Thump {
-                burst: noise::noise_burst(t.seed, &t.impacts, &t.band_db, &p.bands_hz, p.length_s, raw.release.rise_s, sp, rsr).into(),
-                ratio_db: t.ratio_db,
-            })
-            .collect()
-    };
     let pedal = raw.pedal.as_ref().map(|p| Pedal {
         kick_amp: p.kick.amp,
         kick_center: p.kick.center,
         kick_spread: p.kick.spread,
         kick_rolloff: p.kick.rolloff,
         kick_seed: p.kick_seed,
-        down: thumps(&p.down, p),
-        up: thumps(&p.up, p),
+        down: p.down.iter().map(|t| Thump { ratio_db: t.ratio_db }).collect(),
+        up: p.up.iter().map(|t| Thump { ratio_db: t.ratio_db }).collect(),
     });
     let brass = raw.brass.as_ref().map(|b| crate::brass::Tables::load(b, &d).map(std::sync::Arc::new)).transpose()?;
     let body_kind = match (crate::mic::Body::from_name(raw.body.as_deref()), &brass) {
@@ -1485,6 +1613,8 @@ fn build(dec: Decoded) -> Result<Instrument, Error> {
         register_names,
         register_stops,
         extra_globals,
+        burst_plan: std::sync::Arc::new(burst_plan),
+        raw_bursts_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
     };
     inst.compile(rsr, Tuning::default());
     Ok(inst)
@@ -1494,6 +1624,21 @@ impl Instrument {
     /// The microphone geometry for this instrument's body.
     pub fn body(&self) -> crate::mic::Body {
         self.body_kind
+    }
+
+    /// Whether this instrument has any noise bursts to synthesize or cache.
+    pub(crate) fn has_bursts(&self) -> bool {
+        !self.burst_plan.is_empty()
+    }
+
+    /// Whether a cached engine-rate burst set has this instrument's shape.
+    pub(crate) fn bursts_match(&self, set: &crate::burst_cache::BurstSet) -> bool {
+        self.burst_plan.matches(set)
+    }
+
+    /// The reference-rate noise bursts, synthesized once per instrument (shared by clones).
+    pub(crate) fn raw_bursts(&self) -> crate::burst_cache::BurstSet {
+        self.raw_bursts_cache.get_or_init(|| self.burst_plan.synthesize()).clone()
     }
 
     pub fn load(dir: impl AsRef<Path>) -> Result<Self, Error> {
