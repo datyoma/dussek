@@ -335,18 +335,127 @@ pub fn cmac(acc: &mut [realfft::num_complex::Complex32], x: &[realfft::num_compl
 }
 
 const PORTABLE_FMA: bool = cfg!(target_arch = "aarch64");
-/// One chunk at a time on aarch64: a chunk's state and poles take 16 of NEON's 32 registers, two chunks
-/// take them all and spill to the stack at every sample, which an in-order core (a Raspberry Pi 3's)
-/// waits for.
+/// Free decay of `K` chunks (up to four) together over one 4-lane slice of `acc` at a time.
+/// The accumulator is loaded and stored once per `K` chunks instead of once per chunk (a 4×
+/// cut in its streaming), while state and poles stay in registers; two samples ping-pong
+/// through `nr`/`ni` so the loop-carried state needs no register copies. The arithmetic is the
+/// same per lane and in the same chunk order as `decay_body`, so it is bit-exact.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn decay_neon_batch<const K: usize>(
+    sr: &mut [Lane],
+    si: &mut [Lane],
+    pr: &[Lane],
+    pi: &[Lane],
+    acc: &mut [Lane],
+    start: usize,
+) {
+    unsafe {
+        let acc_len = acc.len();
+        let srp = sr.as_mut_ptr() as *mut f32;
+        let sip = si.as_mut_ptr() as *mut f32;
+        let prp = pr.as_ptr() as *const f32;
+        let pip = pi.as_ptr() as *const f32;
+        let accp = acc.as_mut_ptr() as *mut f32;
+        for g in 0..4 {
+            let go = 4 * g;
+            let mut rv = [vdupq_n_f32(0.0); K];
+            let mut iv = [vdupq_n_f32(0.0); K];
+            let mut prv = [vdupq_n_f32(0.0); K];
+            let mut piv = [vdupq_n_f32(0.0); K];
+            let mut npiv = [vdupq_n_f32(0.0); K];
+            for j in 0..K {
+                let at = (start + j) * LANES + go;
+                rv[j] = vld1q_f32(srp.add(at));
+                iv[j] = vld1q_f32(sip.add(at));
+                prv[j] = vld1q_f32(prp.add(at));
+                piv[j] = vld1q_f32(pip.add(at));
+                npiv[j] = vnegq_f32(piv[j]);
+            }
+            let mut nr = [vdupq_n_f32(0.0); K];
+            let mut ni = [vdupq_n_f32(0.0); K];
+            let mut t = 0;
+            while t + 2 <= acc_len {
+                let ap0 = accp.add(t * LANES + go);
+                let mut a0 = vld1q_f32(ap0);
+                for j in 0..K {
+                    a0 = vaddq_f32(a0, rv[j]);
+                    nr[j] = vfmaq_f32(vmulq_f32(iv[j], npiv[j]), rv[j], prv[j]);
+                    ni[j] = vfmaq_f32(vmulq_f32(iv[j], prv[j]), rv[j], piv[j]);
+                }
+                vst1q_f32(ap0, a0);
+                let ap1 = accp.add((t + 1) * LANES + go);
+                let mut a1 = vld1q_f32(ap1);
+                for j in 0..K {
+                    a1 = vaddq_f32(a1, nr[j]);
+                    rv[j] = vfmaq_f32(vmulq_f32(ni[j], npiv[j]), nr[j], prv[j]);
+                    iv[j] = vfmaq_f32(vmulq_f32(ni[j], prv[j]), nr[j], piv[j]);
+                }
+                vst1q_f32(ap1, a1);
+                t += 2;
+            }
+            if t < acc_len {
+                let ap = accp.add(t * LANES + go);
+                let mut a = vld1q_f32(ap);
+                for j in 0..K {
+                    a = vaddq_f32(a, rv[j]);
+                    nr[j] = vfmaq_f32(vmulq_f32(iv[j], npiv[j]), rv[j], prv[j]);
+                    ni[j] = vfmaq_f32(vmulq_f32(iv[j], prv[j]), rv[j], piv[j]);
+                }
+                vst1q_f32(ap, a);
+                rv = nr;
+                iv = ni;
+            }
+            for j in 0..K {
+                let at = (start + j) * LANES + go;
+                vst1q_f32(srp.add(at), rv[j]);
+                vst1q_f32(sip.add(at), iv[j]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn decay_neon(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], acc: &mut [Lane]) {
+    let n = sr.len().min(si.len()).min(pr.len()).min(pi.len());
+    if n == 0 || acc.is_empty() {
+        return;
+    }
+    if acc.len() == 1 {
+        return decay_body::<true, false>(sr, si, &pr[..n], &pi[..n], acc);
+    }
+    let mut c = 0;
+    while c + 4 <= n {
+        unsafe { decay_neon_batch::<4>(sr, si, pr, pi, acc, c) };
+        c += 4;
+    }
+    match n - c {
+        3 => unsafe { decay_neon_batch::<3>(sr, si, pr, pi, acc, c) },
+        2 => unsafe { decay_neon_batch::<2>(sr, si, pr, pi, acc, c) },
+        1 => decay_body::<true, false>(&mut sr[c..n], &mut si[c..n], &pr[c..n], &pi[c..n], acc),
+        _ => {}
+    }
+}
+
+/// Portable fallback pairs chunks (AVX2 has enough registers for two whole chunks); aarch64
+/// uses `decay_neon` above, grouping up to four chunks per lane slice instead.
 const PORTABLE_PAIR: bool = !cfg!(target_arch = "aarch64");
 
 pub fn decay(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], acc: &mut [Lane]) {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2() {
-        // SAFETY: the CPU supports AVX2 and FMA (checked above)
-        return unsafe { decay_avx2(sr, si, pr, pi, acc) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON/FMA are mandatory on aarch64.
+        return unsafe { decay_neon(sr, si, pr, pi, acc) };
     }
-    decay_body::<PORTABLE_FMA, PORTABLE_PAIR>(sr, si, pr, pi, acc)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            // SAFETY: the CPU supports AVX2 and FMA (checked above)
+            return unsafe { decay_avx2(sr, si, pr, pi, acc) };
+        }
+        decay_body::<PORTABLE_FMA, PORTABLE_PAIR>(sr, si, pr, pi, acc)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -516,6 +625,68 @@ mod tests {
                 assert_eq!((g0[i].re.to_bits(), g0[i].im.to_bits()), (e0[i].re.to_bits(), e0[i].im.to_bits()), "n={n} ch0 i={i}");
                 assert_eq!((g1[i].re.to_bits(), g1[i].im.to_bits()), (e1[i].re.to_bits(), e1[i].im.to_bits()), "n={n} ch1 i={i}");
             }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_decay_matches_portable_bits() {
+        let mut s = 0x9182_7364_5abc_def1u64;
+        let mut next = || {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            ((s >> 40) as f32 / 16_777_216.0 - 0.5) * 2.0
+        };
+        for &chunks in &[1usize, 2, 3, 4, 5, 6, 7, 8, 9, 12] {
+            for &samples in &[1usize, 2, 3, 7, 16, 63, 64, 65] {
+                let pr: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 0.99)).collect();
+                let pi: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 0.09)).collect();
+                let sr: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next())).collect();
+                let si: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next())).collect();
+                let acc: Vec<Lane> = (0..samples).map(|_| std::array::from_fn(|_| next())).collect();
+                let (mut r0, mut i0, mut a0) = (sr.clone(), si.clone(), acc.clone());
+                let (mut r1, mut i1, mut a1) = (sr, si, acc);
+                unsafe { decay_neon(&mut r0, &mut i0, &pr, &pi, &mut a0) };
+                decay_body::<true, false>(&mut r1, &mut i1, &pr, &pi, &mut a1);
+                assert!(r0 == r1 && i0 == i1 && a0 == a1, "chunks={chunks} samples={samples}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn decay_bench() {
+        use std::time::Instant;
+        let samples: usize = std::env::var("DECAY_SAMPLES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        let max_chunks: usize = std::env::var("DECAY_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let iters: usize = std::env::var("DECAY_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+        for chunks in 1..=max_chunks {
+            let mut x = 0x1234_5678_9abc_def0u64;
+            let mut next = || {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                ((x >> 40) as f32 / 16_777_216.0 - 0.5) * 2.0
+            };
+            let pr: Vec<Lane> = (0..chunks).map(|c| std::array::from_fn(|l| {
+                let th = 0.002 + 0.01 * ((c * 16 + l) % 97) as f32;
+                th.cos()
+            })).collect();
+            let pi: Vec<Lane> = (0..chunks).map(|c| std::array::from_fn(|l| {
+                let th = 0.002 + 0.01 * ((c * 16 + l) % 97) as f32;
+                th.sin()
+            })).collect();
+            let mut sr: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 1e-3)).collect();
+            let mut si: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 1e-3)).collect();
+            let mut acc = vec![[0.0f32; LANES]; samples];
+            for _ in 0..64 { decay(&mut sr, &mut si, &pr, &pi, &mut acc); }
+            for a in &mut acc { a.fill(0.0); }
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                decay(&mut sr, &mut si, &pr, &pi, &mut acc);
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let call_ns = dt * 1e9 / iters as f64;
+            let ps = call_ns / (chunks * samples) as f64 * 1000.0;
+            let h = sr[0][0].to_bits() ^ si[0][0].to_bits() ^ acc[0][0].to_bits();
+            println!("chunks={chunks} samples={samples} iters={iters} ns_call={call_ns:.1} ps_chunk_sample={ps:.1} hash={h:08x}");
         }
     }
 }
