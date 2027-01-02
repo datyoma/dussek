@@ -37,15 +37,6 @@ fn compute_twiddle(index: usize, fft_len: usize) -> Complex32 {
     Complex32::new(angle.cos() as f32, angle.sin() as f32)
 }
 
-fn zip3<A, B, C>(a: A, b: B, c: C) -> impl Iterator<Item = (A::Item, B::Item, C::Item)>
-where
-    A: IntoIterator,
-    B: IntoIterator,
-    C: IntoIterator,
-{
-    a.into_iter().zip(b.into_iter().zip(c)).map(|(x, (y, z))| (x, y, z))
-}
-
 /// Planner compatible with the small subset of RealFFT used by `Convolver`.
 pub struct RealFftPlanner<T = f32> {
     _marker: PhantomData<T>,
@@ -129,25 +120,11 @@ impl RealToComplex {
             }
             _ => return Ok(()),
         }
-        for (twiddle, out, out_rev) in zip3(
-            self.twiddles.iter(),
-            output_left.iter_mut(),
-            output_right.iter_mut().rev(),
-        ) {
-            let sum = *out + *out_rev;
-            let diff = *out - *out_rev;
-            let half = 0.5f32;
-            let twiddled_re_sum = sum * twiddle.re;
-            let twiddled_im_sum = sum * twiddle.im;
-            let twiddled_re_diff = diff * twiddle.re;
-            let twiddled_im_diff = diff * twiddle.im;
-            let half_sum_re = half * sum.re;
-            let half_diff_im = half * diff.im;
-            let output_twiddled_real = twiddled_re_sum.im + twiddled_im_diff.re;
-            let output_twiddled_im = twiddled_im_sum.im - twiddled_re_diff.re;
-            *out = Complex32::new(half_sum_re + output_twiddled_real, half_diff_im + output_twiddled_im);
-            *out_rev = Complex32::new(half_sum_re - output_twiddled_real, output_twiddled_im - half_diff_im);
-        }
+        let count = self.twiddles.len();
+        let left = &mut output_left[..count];
+        let right_len = output_right.len();
+        let right = &mut output_right[right_len - count..];
+        unsafe { crate::neon::real_forward_postprocess(left, right, &self.twiddles); }
         if output.len() % 2 == 1 {
             if let Some(center_element) = output.get_mut(output.len() / 2) {
                 center_element.im = -center_element.im;
@@ -211,22 +188,11 @@ impl ComplexToReal {
             }
             _ => return Ok(()),
         }
-        for (twiddle, fft_input, fft_input_rev) in zip3(
-            self.twiddles.iter(),
-            input_left.iter_mut(),
-            input_right.iter_mut().rev(),
-        ) {
-            let sum = *fft_input + *fft_input_rev;
-            let diff = *fft_input - *fft_input_rev;
-            let twiddled_re_sum = sum * twiddle.re;
-            let twiddled_im_sum = sum * twiddle.im;
-            let twiddled_re_diff = diff * twiddle.re;
-            let twiddled_im_diff = diff * twiddle.im;
-            let output_twiddled_real = twiddled_re_sum.im + twiddled_im_diff.re;
-            let output_twiddled_im = twiddled_im_sum.im - twiddled_re_diff.re;
-            *fft_input = Complex32::new(sum.re - output_twiddled_real, diff.im - output_twiddled_im);
-            *fft_input_rev = Complex32::new(sum.re + output_twiddled_real, -output_twiddled_im - diff.im);
-        }
+        let count = self.twiddles.len();
+        let left = &mut input_left[..count];
+        let right_len = input_right.len();
+        let right = &mut input_right[right_len - count..];
+        unsafe { crate::neon::real_inverse_preprocess(left, right, &self.twiddles); }
         if input.len() % 2 == 1 {
             let center_element = input[input.len() / 2];
             let doubled = center_element + center_element;

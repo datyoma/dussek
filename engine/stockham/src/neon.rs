@@ -535,3 +535,158 @@ impl StockhamF32 {
         }
     }
 }
+
+#[inline(always)]
+unsafe fn reverse4_f32(v: float32x4_t) -> float32x4_t {
+    unsafe {
+        let r = vrev64q_f32(v);
+        vextq_f32::<2>(r, r)
+    }
+}
+
+/// Vectorised post-processing for an even-length real-to-complex FFT.
+/// `left` is the paired low half in ascending order; `right` is the paired high
+/// half in ascending memory order (paired with `left` from its end backwards).
+/// The first/last bins and the centre bin are handled by the caller.
+pub(crate) unsafe fn real_forward_postprocess(left: &mut [Complex32], right: &mut [Complex32], twiddles: &[Complex32]) {
+    let n = left.len();
+    debug_assert_eq!(twiddles.len(), n);
+    debug_assert_eq!(right.len(), n);
+    unsafe {
+        let lp = left.as_mut_ptr();
+        let rp = right.as_mut_ptr();
+        let tp = twiddles.as_ptr();
+        let half = vdup_n_f32(0.5);
+        let mut i = 0usize;
+        let half4 = vdupq_n_f32(0.5);
+        while i + 4 <= n {
+            let l = vld2q_f32(lp.add(i) as *const f32);
+            let r = vld2q_f32(rp.add(n - 4 - i) as *const f32);
+            let t = vld2q_f32(tp.add(i) as *const f32);
+            let a_re = l.0;
+            let a_im = l.1;
+            let b_re = reverse4_f32(r.0);
+            let b_im = reverse4_f32(r.1);
+            let sum_re = vaddq_f32(a_re, b_re);
+            let sum_im = vaddq_f32(a_im, b_im);
+            let diff_re = vsubq_f32(a_re, b_re);
+            let diff_im = vsubq_f32(a_im, b_im);
+            let out_real = vaddq_f32(vmulq_f32(sum_im, t.0), vmulq_f32(diff_re, t.1));
+            let out_imag = vsubq_f32(vmulq_f32(sum_im, t.1), vmulq_f32(diff_re, t.0));
+            let half_sum_re = vmulq_f32(sum_re, half4);
+            let half_diff_im = vmulq_f32(diff_im, half4);
+            let out_re = vaddq_f32(half_sum_re, out_real);
+            let out_im = vaddq_f32(half_diff_im, out_imag);
+            let rev_re = vsubq_f32(half_sum_re, out_real);
+            let rev_im = vsubq_f32(out_imag, half_diff_im);
+            vst2q_f32(lp.add(i) as *mut f32, float32x4x2_t(out_re, out_im));
+            vst2q_f32(rp.add(n - 4 - i) as *mut f32, float32x4x2_t(reverse4_f32(rev_re), reverse4_f32(rev_im)));
+            i += 4;
+        }
+        while i + 2 <= n {
+            let l = vld2_f32(lp.add(i) as *const f32);
+            let r = vld2_f32(rp.add(n - 2 - i) as *const f32);
+            let t = vld2_f32(tp.add(i) as *const f32);
+            let a_re = l.0;
+            let a_im = l.1;
+            let b_re = vext_f32::<1>(r.0, r.0);
+            let b_im = vext_f32::<1>(r.1, r.1);
+            let sum_re = vadd_f32(a_re, b_re);
+            let sum_im = vadd_f32(a_im, b_im);
+            let diff_re = vsub_f32(a_re, b_re);
+            let diff_im = vsub_f32(a_im, b_im);
+            let out_real = vadd_f32(vmul_f32(sum_im, t.0), vmul_f32(diff_re, t.1));
+            let out_imag = vsub_f32(vmul_f32(sum_im, t.1), vmul_f32(diff_re, t.0));
+            let half_sum_re = vmul_f32(sum_re, half);
+            let half_diff_im = vmul_f32(diff_im, half);
+            let out_re = vadd_f32(half_sum_re, out_real);
+            let out_im = vadd_f32(half_diff_im, out_imag);
+            let rev_re = vsub_f32(half_sum_re, out_real);
+            let rev_im = vsub_f32(out_imag, half_diff_im);
+            vst2_f32(lp.add(i) as *mut f32, float32x2x2_t(out_re, out_im));
+            vst2_f32(rp.add(n - 2 - i) as *mut f32, float32x2x2_t(vext_f32::<1>(rev_re, rev_re), vext_f32::<1>(rev_im, rev_im)));
+            i += 2;
+        }
+        if i < n {
+            let a = *left.get_unchecked(i);
+            let b = *right.get_unchecked(n - 1 - i);
+            let tw = *twiddles.get_unchecked(i);
+            let sum = a + b;
+            let diff = a - b;
+            let output_twiddled_real = sum.im * tw.re + diff.re * tw.im;
+            let output_twiddled_im = sum.im * tw.im - diff.re * tw.re;
+            let half_sum_re = 0.5f32 * sum.re;
+            let half_diff_im = 0.5f32 * diff.im;
+            *left.get_unchecked_mut(i) = Complex32::new(half_sum_re + output_twiddled_real, half_diff_im + output_twiddled_im);
+            *right.get_unchecked_mut(n - 1 - i) = Complex32::new(half_sum_re - output_twiddled_real, output_twiddled_im - half_diff_im);
+        }
+    }
+}
+
+/// Vectorised pre-processing for an even-length complex-to-real FFT.
+pub(crate) unsafe fn real_inverse_preprocess(left: &mut [Complex32], right: &mut [Complex32], twiddles: &[Complex32]) {
+    let n = left.len();
+    debug_assert_eq!(twiddles.len(), n);
+    debug_assert_eq!(right.len(), n);
+    unsafe {
+        let lp = left.as_mut_ptr();
+        let rp = right.as_mut_ptr();
+        let tp = twiddles.as_ptr();
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let l = vld2q_f32(lp.add(i) as *const f32);
+            let r = vld2q_f32(rp.add(n - 4 - i) as *const f32);
+            let t = vld2q_f32(tp.add(i) as *const f32);
+            let a_re = l.0;
+            let a_im = l.1;
+            let b_re = reverse4_f32(r.0);
+            let b_im = reverse4_f32(r.1);
+            let sum_re = vaddq_f32(a_re, b_re);
+            let sum_im = vaddq_f32(a_im, b_im);
+            let diff_re = vsubq_f32(a_re, b_re);
+            let diff_im = vsubq_f32(a_im, b_im);
+            let out_real = vaddq_f32(vmulq_f32(sum_im, t.0), vmulq_f32(diff_re, t.1));
+            let out_imag = vsubq_f32(vmulq_f32(sum_im, t.1), vmulq_f32(diff_re, t.0));
+            let new_re = vsubq_f32(sum_re, out_real);
+            let new_im = vsubq_f32(diff_im, out_imag);
+            let rev_re = vaddq_f32(sum_re, out_real);
+            let rev_im = vsubq_f32(vnegq_f32(out_imag), diff_im);
+            vst2q_f32(lp.add(i) as *mut f32, float32x4x2_t(new_re, new_im));
+            vst2q_f32(rp.add(n - 4 - i) as *mut f32, float32x4x2_t(reverse4_f32(rev_re), reverse4_f32(rev_im)));
+            i += 4;
+        }
+        while i + 2 <= n {
+            let l = vld2_f32(lp.add(i) as *const f32);
+            let r = vld2_f32(rp.add(n - 2 - i) as *const f32);
+            let t = vld2_f32(tp.add(i) as *const f32);
+            let a_re = l.0;
+            let a_im = l.1;
+            let b_re = vext_f32::<1>(r.0, r.0);
+            let b_im = vext_f32::<1>(r.1, r.1);
+            let sum_re = vadd_f32(a_re, b_re);
+            let sum_im = vadd_f32(a_im, b_im);
+            let diff_re = vsub_f32(a_re, b_re);
+            let diff_im = vsub_f32(a_im, b_im);
+            let out_real = vadd_f32(vmul_f32(sum_im, t.0), vmul_f32(diff_re, t.1));
+            let out_imag = vsub_f32(vmul_f32(sum_im, t.1), vmul_f32(diff_re, t.0));
+            let new_re = vsub_f32(sum_re, out_real);
+            let new_im = vsub_f32(diff_im, out_imag);
+            let rev_re = vadd_f32(sum_re, out_real);
+            let rev_im = vsub_f32(vneg_f32(out_imag), diff_im);
+            vst2_f32(lp.add(i) as *mut f32, float32x2x2_t(new_re, new_im));
+            vst2_f32(rp.add(n - 2 - i) as *mut f32, float32x2x2_t(vext_f32::<1>(rev_re, rev_re), vext_f32::<1>(rev_im, rev_im)));
+            i += 2;
+        }
+        if i < n {
+            let a = *left.get_unchecked(i);
+            let b = *right.get_unchecked(n - 1 - i);
+            let tw = *twiddles.get_unchecked(i);
+            let sum = a + b;
+            let diff = a - b;
+            let output_twiddled_real = sum.im * tw.re + diff.re * tw.im;
+            let output_twiddled_im = sum.im * tw.im - diff.re * tw.re;
+            *left.get_unchecked_mut(i) = Complex32::new(sum.re - output_twiddled_real, diff.im - output_twiddled_im);
+            *right.get_unchecked_mut(n - 1 - i) = Complex32::new(sum.re + output_twiddled_real, -output_twiddled_im - diff.im);
+        }
+    }
+}

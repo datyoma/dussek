@@ -10,6 +10,7 @@
 //! per base block stays even.
 
 use realfft::num_complex::Complex32;
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(target_arch = "aarch64")]
 use stockham::{ComplexToReal, RealFftPlanner, RealToComplex};
 #[cfg(not(target_arch = "aarch64"))]
@@ -25,6 +26,33 @@ type InvFft = ComplexToReal;
 type FwdFft = Arc<dyn RealToComplex<f32>>;
 #[cfg(not(target_arch = "aarch64"))]
 type InvFft = Arc<dyn ComplexToReal<f32>>;
+
+/// Partition products batched per scheduling batch.
+const CMAC_BATCH: usize = 4;
+
+static NEXT_CONV_PHASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Target `ahead` end for a base-block tick, batching up to `CMAC_BATCH` products and
+/// spreading the batches over the stage period. `phase` staggers stages so their batches
+/// do not all land in the same base block.
+fn scheduled_upto(p: usize, ticks: usize, tick: usize, phase: u8) -> usize {
+    let nprod = p.saturating_sub(1);
+    let batches = nprod.div_ceil(CMAC_BATCH);
+    if batches == 0 {
+        return p;
+    }
+    let completed = if ticks <= 1 {
+        batches
+    } else if batches <= ticks {
+        let step = ticks / batches;
+        let offset = phase as usize % step;
+        let first = if offset == 0 { step } else { offset };
+        if tick < first { 0 } else { ((tick - first) / step + 1).min(batches) }
+    } else {
+        (tick * batches / ticks).min(batches)
+    };
+    (1 + completed * CMAC_BATCH).min(p)
+}
 
 struct Stage {
     block: usize,
@@ -46,6 +74,8 @@ struct Stage {
     pre: Vec<Vec<Complex32>>,
     /// partitions 1..done already in `pre`
     done: usize,
+    /// stagger phase for batched ahead products
+    batch_phase: u8,
     spec: Vec<Complex32>,
     out: Vec<f32>,
     scratch_fwd: Vec<Complex32>,
@@ -93,6 +123,7 @@ impl Stage {
             fill: 0,
             pre: vec![vec![zero; bins]; irs.len()],
             done: 1,
+            batch_phase: 0,
             spec: vec![zero; bins],
             out: vec![0.0; n],
             scratch_fwd,
@@ -107,20 +138,59 @@ impl Stage {
     /// previous blocks: partition i pairs with the block i − 1 behind the newest stored).
     fn ahead(&mut self, upto: usize) {
         let p = self.partitions();
+        let end = upto.min(p);
+        let start = self.done;
+        let new_done = start.max(end);
         if self.silent_count == p {
-            self.done = self.done.max(upto.min(p)); // nothing but silence stored
+            self.done = new_done; // nothing but silence stored
             return;
         }
-        for (pre, parts) in self.pre.iter_mut().zip(&self.parts) {
-            for (i, h) in parts.iter().enumerate().take(upto.min(p)).skip(self.done) {
-                let at = (self.head + i - 1) % p;
-                if self.silent[at] {
-                    continue;
+        if start < end {
+            let mut first = self.head + start;
+            if first >= p {
+                first -= p;
+            }
+            let first = if first == 0 { p - 1 } else { first - 1 };
+            #[cfg(target_arch = "aarch64")]
+            let fused_stereo = self.pre.len() == 2
+                && self.parts.len() == 2
+                && self.pre[0].len() == self.pre[1].len()
+                && self.parts[0].len() >= end
+                && self.parts[1].len() >= end;
+            #[cfg(target_arch = "aarch64")]
+            if fused_stereo {
+                {
+                    let pre = &mut self.pre;
+                    let (p0, p1) = pre.split_at_mut(1);
+                    let (acc0, acc1) = (&mut p0[0], &mut p1[0]);
+                    let mut at = first;
+                    for i in start..end {
+                        if !self.silent[at] {
+                            unsafe { crate::kernel::cmac2_one(acc0, acc1, &self.fdl[at], &self.parts[0][i], &self.parts[1][i]) };
+                        }
+                        at += 1;
+                        if at == p {
+                            at = 0;
+                        }
+                    }
                 }
-                crate::kernel::cmac(pre, &self.fdl[at], h);
+                self.done = new_done;
+                return;
+            }
+            for (pre, parts) in self.pre.iter_mut().zip(&self.parts) {
+                let mut at = first;
+                for h in &parts[start..end] {
+                    if !self.silent[at] {
+                        crate::kernel::cmac(pre, &self.fdl[at], h);
+                    }
+                    at += 1;
+                    if at == p {
+                        at = 0;
+                    }
+                }
             }
         }
-        self.done = self.done.max(upto.min(p));
+        self.done = new_done;
     }
 
     /// Feed one base block; when the stage's block completes, add its output (block
@@ -134,8 +204,7 @@ impl Stage {
         let ticks = b / base;
         let tick = self.fill / base;
         let p = self.partitions();
-        let even = 1 + (p - 1) * tick / ticks;
-        self.ahead(even.min(self.done + (p - self.done).div_ceil(ticks - tick + 1)));
+        self.ahead(scheduled_upto(p, ticks, tick, self.batch_phase));
         if self.fill < b {
             return;
         }
@@ -206,10 +275,13 @@ impl Convolver {
         let mut blocks = vec![base];
         blocks.extend(larger.iter().copied().filter(|&b| b - base < len));
         let mut stages = Vec::new();
+        let phase = (NEXT_CONV_PHASE.fetch_add(1, Ordering::Relaxed) % 4) as u8;
         for (i, &b) in blocks.iter().enumerate() {
             let from = b - base;
             let to = blocks.get(i + 1).map_or(len, |&nb| nb - base).min(len);
-            stages.push(Stage::new(irs, b, if i == 0 { 0 } else { from }, to, &mut planner));
+            let mut stage = Stage::new(irs, b, if i == 0 { 0 } else { from }, to, &mut planner);
+            stage.batch_phase = phase;
+            stages.push(stage);
         }
         let ring_len = (2 * blocks.last().copied().unwrap_or(base)).next_power_of_two();
         debug_assert!(ring_len % base == 0, "the output ring holds whole base blocks");
@@ -399,6 +471,136 @@ mod tests {
                 assert!((y - want).abs() < 2e-3 * want.abs().max(1.0), "block {k}, sample {j}: {y} vs {want}");
             }
         }
+    }
+
+    /// Microbenchmark for `Stage::ahead` alone (run with `--ignored --nocapture`).
+    /// Uses synthetic decaying impulse responses matching the grand's body/room stage
+    /// lengths at 33075 Hz: 16 body zones + 2 rooms + diffuse; each has a 64-sample base
+    /// stage and a 1024-sample larger stage. Returns a checksum over the resulting `pre`
+    /// spectra so the bit-exactness of cmac variants can be asserted.
+    struct BenchStage {
+        stage: Stage,
+        fill: usize,
+    }
+
+    impl BenchStage {
+        fn new(block: usize, from: usize, to: usize, seed: u64, planner: &mut RealFftPlanner<f32>) -> Self {
+            let len = to.max(block);
+            let mut irs = vec![vec![0.0f32; len]; 2];
+            let mut x = seed | 1;
+            let mut next = || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 40) as f32 / 16_777_216.0 - 0.5) * 2.0e-4
+            };
+            for ch in &mut irs {
+                for (i, v) in ch.iter_mut().enumerate() {
+                    *v = next() * (1.0 - 0.9 * i as f32 / len as f32);
+                }
+            }
+            let mut stage = Stage::new(&irs, block, from, to.min(len), planner);
+            for spec in &mut stage.fdl {
+                for c in spec.iter_mut() {
+                    *c = Complex32::new(next(), next());
+                }
+            }
+            stage.silent.fill(false);
+            stage.silent_count = 0;
+            stage.head = 0;
+            stage.done = 1;
+            for pre in &mut stage.pre {
+                pre.fill(Complex32::new(0.0, 0.0));
+            }
+            Self { stage, fill: 0 }
+        }
+
+        /// The `Stage::push` calls to `ahead` for one base block, without transforms/rings.
+        fn ahead_block(&mut self) {
+            const BASE: usize = 64;
+            let b = self.stage.block;
+            self.fill += BASE;
+            let p = self.stage.partitions();
+            let ticks = b / BASE;
+            let tick = self.fill / BASE;
+            let upto = scheduled_upto(p, ticks, tick, self.stage.batch_phase);
+            self.stage.ahead(upto);
+            if self.fill >= b {
+                self.fill = 0;
+                self.stage.ahead(p);
+                self.stage.head = (self.stage.head + p - 1) % p;
+                self.stage.done = 1;
+            }
+        }
+
+        fn update_hash(&self, hash: &mut u64) {
+            for pre in &self.stage.pre {
+                for c in pre {
+                    for v in [c.re, c.im] {
+                        *hash ^= v.to_bits() as u64;
+                        *hash = hash.wrapping_mul(0x100_0000_01b3);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn stage_ahead_bench() {
+        use std::time::Instant;
+        let mode = std::env::var("STAGE_MODE").unwrap_or_else(|_| "all".into());
+        let blocks: usize = std::env::var("STAGE_BLOCKS").ok().and_then(|s| s.parse().ok()).unwrap_or(1000);
+        let warmup: usize = std::env::var("STAGE_WARMUP").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+        let (body_len, room_len) = (16_538usize, 66_150usize);
+        let mut planner = RealFftPlanner::<f32>::new();
+        let mut stages = Vec::new();
+        let mut next_phase = 0u8;
+        let mut add = |block: usize, from: usize, to: usize, seed: u64, planner: &mut RealFftPlanner<f32>, stages: &mut Vec<BenchStage>| {
+            let mut b = BenchStage::new(block, from, to, seed, planner);
+            b.stage.batch_phase = next_phase;
+            next_phase = (next_phase + 1) & 3;
+            stages.push(b);
+        };
+        let want0 = matches!(mode.as_str(), "all" | "stage0" | "body0" | "room0" | "diffuse0");
+        let want1 = matches!(mode.as_str(), "all" | "stage1" | "body1" | "room1" | "diffuse1");
+        let want_body = matches!(mode.as_str(), "all" | "stage0" | "stage1" | "body0" | "body1");
+        let want_room = matches!(mode.as_str(), "all" | "stage0" | "stage1" | "room0" | "room1");
+        let want_diff = matches!(mode.as_str(), "all" | "stage0" | "stage1" | "diffuse0" | "diffuse1");
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        if want_body && want0 {
+            for _ in 0..16 { add(64, 0, 960, seed, &mut planner, &mut stages); seed = seed.wrapping_add(1); }
+        }
+        if want_room && want0 {
+            for _ in 0..2 { add(64, 0, 960, seed, &mut planner, &mut stages); seed = seed.wrapping_add(1); }
+        }
+        if want_diff && want0 {
+            add(64, 0, 960, seed, &mut planner, &mut stages); seed = seed.wrapping_add(1);
+        }
+        if want_body && want1 {
+            for _ in 0..16 { add(1024, 960, body_len, seed, &mut planner, &mut stages); seed = seed.wrapping_add(1); }
+        }
+        if want_room && want1 {
+            for _ in 0..2 { add(1024, 960, room_len, seed, &mut planner, &mut stages); seed = seed.wrapping_add(1); }
+        }
+        if want_diff && want1 {
+            add(1024, 960, body_len, seed, &mut planner, &mut stages);
+        }
+        eprintln!("stage_ahead_bench mode={mode} stages={} blocks={blocks}", stages.len());
+        for _ in 0..warmup {
+            for st in &mut stages { st.ahead_block(); }
+        }
+        let t0 = Instant::now();
+        for _ in 0..blocks {
+            for st in &mut stages { st.ahead_block(); }
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        let mut hash = 0xcbf29ce484222325u64;
+        for st in &stages { st.update_hash(&mut hash); }
+        println!(
+            "mode={mode} stages={} blocks={blocks} total={:.6}s ns_per_block={:.1} ns_per_stage_block={:.1} hash={hash:016x}",
+            stages.len(), elapsed, elapsed * 1e9 / blocks as f64, elapsed * 1e9 / (blocks * stages.len()) as f64
+        );
     }
 }
 

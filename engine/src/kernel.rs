@@ -6,6 +6,9 @@
 //! Dispatch: AVX2+FMA when the CPU has it (x86-64), otherwise the portable build
 //! (with fused multiply-adds on aarch64, where they are part of the base ISA).
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
+
 pub const LANES: usize = 16;
 pub type Lane = [f32; LANES];
 
@@ -214,6 +217,108 @@ fn cmac_avx2(acc: &mut [realfft::num_complex::Complex32], x: &[realfft::num_comp
     cmac_body::<true>(&mut acc[4 * quads..n], &x[4 * quads..n], &h[4 * quads..n]);
 }
 
+/// NEON spectral products: 32 complexes per outer step (eight unrolled four-complex
+/// groups), `ld2`/`st2` keeping real and imaginary in separate vector lanes.
+///
+/// The real product is written as `acc - fms(xi·hi, xr, hr)`: `fms` gives
+/// `round(xi·hi - xr·hr)`, whose negation is the `fma(xr, hr, -round(xi·hi))` product
+/// the scalar kernel defines, and the subtraction folds the negation into the `acc` add.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn prefetch_l1(ptr: *const f32) {
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn cmac_neon(acc: &mut [realfft::num_complex::Complex32], x: &[realfft::num_complex::Complex32], h: &[realfft::num_complex::Complex32]) {
+    let n = acc.len().min(x.len()).min(h.len());
+    let groups = n / 32;
+    unsafe {
+        let (pa, px, ph) = (acc.as_mut_ptr() as *mut f32, x.as_ptr() as *const f32, h.as_ptr() as *const f32);
+        for q in 0..groups {
+            if groups > 2 && q + 1 < groups {
+                let next = 64 * (q + 1);
+                for off in [0usize, 16, 32, 48] {
+                    prefetch_l1(px.add(next + off));
+                    prefetch_l1(ph.add(next + off));
+                }
+            }
+            for k in 0..8 {
+                let o = 64 * q + 8 * k;
+                let a = vld2q_f32(px.add(o));
+                let (xr, xi) = (a.0, a.1);
+                let b = vld2q_f32(ph.add(o));
+                let (hr, hi) = (b.0, b.1);
+                let c = vld2q_f32(pa.add(o));
+                let (ar, ai) = (c.0, c.1);
+                let ar = vsubq_f32(ar, vfmsq_f32(vmulq_f32(xi, hi), xr, hr));
+                let ai = vaddq_f32(ai, vfmaq_f32(vmulq_f32(xi, hr), xr, hi));
+                vst2q_f32(pa.add(o), float32x4x2_t(ar, ai));
+            }
+        }
+    }
+    let done = 32 * groups;
+    cmac_body::<PORTABLE_FMA>(&mut acc[done..n], &x[done..n], &h[done..n]);
+}
+
+/// Fused two-channel spectral product: `acc0 += x*h0` and `acc1 += x*h1`, sharing each
+/// `x` load across both channels. Same per-bin arithmetic as `cmac`, so bit-exact.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn cmac2_one(acc0: &mut [realfft::num_complex::Complex32], acc1: &mut [realfft::num_complex::Complex32], x: &[realfft::num_complex::Complex32], h0: &[realfft::num_complex::Complex32], h1: &[realfft::num_complex::Complex32]) {
+    let n = acc0.len().min(acc1.len()).min(x.len()).min(h0.len()).min(h1.len());
+    let groups = n / 32;
+    unsafe {
+        let (pa0, pa1) = (acc0.as_mut_ptr() as *mut f32, acc1.as_mut_ptr() as *mut f32);
+        let (px, ph0, ph1) = (x.as_ptr() as *const f32, h0.as_ptr() as *const f32, h1.as_ptr() as *const f32);
+        for q in 0..groups {
+            if groups > 2 && q + 1 < groups {
+                let next = 64 * (q + 1);
+                for off in [0usize, 16, 32, 48] {
+                    prefetch_l1(px.add(next + off));
+                    prefetch_l1(ph0.add(next + off));
+                    prefetch_l1(ph1.add(next + off));
+                }
+            }
+            for k in 0..8 {
+                let o = 64 * q + 8 * k;
+                let xv = vld2q_f32(px.add(o));
+                let (xr, xi) = (xv.0, xv.1);
+                let a0 = vld2q_f32(pa0.add(o));
+                let (mut ar0, mut ai0) = (a0.0, a0.1);
+                let h0v = vld2q_f32(ph0.add(o));
+                let (h0r, h0i) = (h0v.0, h0v.1);
+                ar0 = vsubq_f32(ar0, vfmsq_f32(vmulq_f32(xi, h0i), xr, h0r));
+                ai0 = vaddq_f32(ai0, vfmaq_f32(vmulq_f32(xi, h0r), xr, h0i));
+                let a1 = vld2q_f32(pa1.add(o));
+                let (mut ar1, mut ai1) = (a1.0, a1.1);
+                let h1v = vld2q_f32(ph1.add(o));
+                let (h1r, h1i) = (h1v.0, h1v.1);
+                ar1 = vsubq_f32(ar1, vfmsq_f32(vmulq_f32(xi, h1i), xr, h1r));
+                ai1 = vaddq_f32(ai1, vfmaq_f32(vmulq_f32(xi, h1r), xr, h1i));
+                vst2q_f32(pa0.add(o), float32x4x2_t(ar0, ai0));
+                vst2q_f32(pa1.add(o), float32x4x2_t(ar1, ai1));
+            }
+        }
+    }
+    let done = 32 * groups;
+    for idx in done..n {
+        let xv = x[idx];
+        let mut a0 = acc0[idx];
+        let mut a1 = acc1[idx];
+        let (r, i) = cmul::<true>(xv.re, xv.im, h0[idx].re, h0[idx].im);
+        a0.re += r;
+        a0.im += i;
+        let (r, i) = cmul::<true>(xv.re, xv.im, h1[idx].re, h1[idx].im);
+        a1.re += r;
+        a1.im += i;
+        acc0[idx] = a0;
+        acc1[idx] = a1;
+    }
+}
+
 /// acc[k] += x[k] · h[k] over complex spectra (AVX2+FMA where the CPU has it).
 pub fn cmac(acc: &mut [realfft::num_complex::Complex32], x: &[realfft::num_complex::Complex32], h: &[realfft::num_complex::Complex32]) {
     #[cfg(target_arch = "x86_64")]
@@ -221,6 +326,11 @@ pub fn cmac(acc: &mut [realfft::num_complex::Complex32], x: &[realfft::num_compl
         // SAFETY: the CPU supports AVX2 and FMA (checked above)
         return unsafe { cmac_avx2(acc, x, h) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return cmac_neon(acc, x, h);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     cmac_body::<PORTABLE_FMA>(acc, x, h)
 }
 
@@ -350,6 +460,61 @@ mod tests {
                     run(&mut r1[c..c + 1], &mut i1[c..c + 1], c..c + 1, &mut acc1);
                 }
                 assert!(r == r1 && i == i1 && acc == acc1, "kernel {k}, {n} chunks");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_cmac_matches_scalar_bits() {
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / 16_777_216.0 - 0.5) * 2.0
+        };
+        for &n in &[1usize, 2, 3, 4, 5, 7, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1025, 2048, 2053] {
+            let x: Vec<realfft::num_complex::Complex32> = (0..n).map(|_| realfft::num_complex::Complex32::new(next(), next())).collect();
+            let h: Vec<realfft::num_complex::Complex32> = (0..n).map(|_| realfft::num_complex::Complex32::new(next(), next())).collect();
+            let a: Vec<realfft::num_complex::Complex32> = (0..n).map(|_| realfft::num_complex::Complex32::new(next(), next())).collect();
+            let mut expected = a.clone();
+            cmac_body::<true>(&mut expected, &x, &h);
+            for f in [cmac_neon, cmac] {
+                let mut got = a.clone();
+                f(&mut got, &x, &h);
+                for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+                    assert_eq!((g.re.to_bits(), g.im.to_bits()), (e.re.to_bits(), e.im.to_bits()), "n={n} k={i}");
+                }
+            }
+        }
+    }
+
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fused_cmac2_one_matches_separate_channels() {
+        let mut s = 0x0dd0_cafe_beef_1234u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / 16_777_216.0 - 0.5) * 2.0
+        };
+        for &n in &[1usize, 4, 31, 32, 33, 65, 129, 1025, 2053] {
+            let x: Vec<realfft::num_complex::Complex32> = (0..n).map(|_| realfft::num_complex::Complex32::new(next(), next())).collect();
+            let h0: Vec<realfft::num_complex::Complex32> = (0..n).map(|_| realfft::num_complex::Complex32::new(next(), next())).collect();
+            let h1: Vec<realfft::num_complex::Complex32> = (0..n).map(|_| realfft::num_complex::Complex32::new(next(), next())).collect();
+            let a0: Vec<realfft::num_complex::Complex32> = (0..n).map(|_| realfft::num_complex::Complex32::new(next(), next())).collect();
+            let a1: Vec<realfft::num_complex::Complex32> = (0..n).map(|_| realfft::num_complex::Complex32::new(next(), next())).collect();
+            let (mut e0, mut e1) = (a0.clone(), a1.clone());
+            cmac(&mut e0, &x, &h0);
+            cmac(&mut e1, &x, &h1);
+            let (mut g0, mut g1) = (a0, a1);
+            unsafe { cmac2_one(&mut g0, &mut g1, &x, &h0, &h1); }
+            for i in 0..n {
+                assert_eq!((g0[i].re.to_bits(), g0[i].im.to_bits()), (e0[i].re.to_bits(), e0[i].im.to_bits()), "n={n} ch0 i={i}");
+                assert_eq!((g1[i].re.to_bits(), g1[i].im.to_bits()), (e1[i].re.to_bits(), e1[i].im.to_bits()), "n={n} ch1 i={i}");
             }
         }
     }
