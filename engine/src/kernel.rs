@@ -437,9 +437,285 @@ unsafe fn decay_neon(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane],
     }
 }
 
+/// Driven chunks, K at a time over one 4-lane slice of `acc`. Like `decay_neon_batch` the
+/// accumulator is streamed once per K chunks instead of once per chunk; the state's real part
+/// ping-pongs across two samples (`rv` -> `nr` -> `rv`) so there are no loop-carried copies.
+/// Same arithmetic and chunk order as `driven_body`, so bit-exact.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn driven_neon_batch<const K: usize>(
+    sr: &mut [Lane],
+    si: &mut [Lane],
+    pr: &[Lane],
+    pi: &[Lane],
+    br: &[Lane],
+    bi: &[Lane],
+    x: &[f32],
+    acc: &mut [Lane],
+    start: usize,
+) {
+    unsafe {
+        let acc_len = acc.len().min(x.len());
+        let srp = sr.as_mut_ptr() as *mut f32;
+        let sip = si.as_mut_ptr() as *mut f32;
+        let prp = pr.as_ptr() as *const f32;
+        let pip = pi.as_ptr() as *const f32;
+        let brp = br.as_ptr() as *const f32;
+        let bip = bi.as_ptr() as *const f32;
+        let xp = x.as_ptr();
+        let accp = acc.as_mut_ptr() as *mut f32;
+        for g in 0..4 {
+            let go = 4 * g;
+            let mut rv = [vdupq_n_f32(0.0); K];
+            let mut iv = [vdupq_n_f32(0.0); K];
+            let mut prv = [vdupq_n_f32(0.0); K];
+            let mut piv = [vdupq_n_f32(0.0); K];
+            let mut npiv = [vdupq_n_f32(0.0); K];
+            let mut brv = [vdupq_n_f32(0.0); K];
+            let mut biv = [vdupq_n_f32(0.0); K];
+            for j in 0..K {
+                let at = (start + j) * LANES + go;
+                rv[j] = vld1q_f32(srp.add(at));
+                iv[j] = vld1q_f32(sip.add(at));
+                prv[j] = vld1q_f32(prp.add(at));
+                piv[j] = vld1q_f32(pip.add(at));
+                brv[j] = vld1q_f32(brp.add(at));
+                biv[j] = vld1q_f32(bip.add(at));
+                npiv[j] = vnegq_f32(piv[j]);
+            }
+            let mut nr = [vdupq_n_f32(0.0); K];
+            let mut t = 0;
+            while t + 2 <= acc_len {
+                let x0 = vdupq_n_f32(*xp.add(t));
+                let ap0 = accp.add(t * LANES + go);
+                let mut a0 = vld1q_f32(ap0);
+                for j in 0..K {
+                    let t0 = vmulq_f32(iv[j], npiv[j]);
+                    iv[j] = vmulq_f32(iv[j], prv[j]);
+                    iv[j] = vfmaq_f32(iv[j], rv[j], piv[j]);
+                    nr[j] = vfmaq_f32(t0, rv[j], prv[j]);
+                    nr[j] = vfmaq_f32(nr[j], brv[j], x0);
+                    iv[j] = vfmaq_f32(iv[j], biv[j], x0);
+                    a0 = vaddq_f32(a0, nr[j]);
+                }
+                vst1q_f32(ap0, a0);
+                let x1 = vdupq_n_f32(*xp.add(t + 1));
+                let ap1 = accp.add((t + 1) * LANES + go);
+                let mut a1 = vld1q_f32(ap1);
+                for j in 0..K {
+                    let t0 = vmulq_f32(iv[j], npiv[j]);
+                    iv[j] = vmulq_f32(iv[j], prv[j]);
+                    iv[j] = vfmaq_f32(iv[j], nr[j], piv[j]);
+                    rv[j] = vfmaq_f32(t0, nr[j], prv[j]);
+                    rv[j] = vfmaq_f32(rv[j], brv[j], x1);
+                    iv[j] = vfmaq_f32(iv[j], biv[j], x1);
+                    a1 = vaddq_f32(a1, rv[j]);
+                }
+                vst1q_f32(ap1, a1);
+                t += 2;
+            }
+            if t < acc_len {
+                let x0 = vdupq_n_f32(*xp.add(t));
+                let ap = accp.add(t * LANES + go);
+                let mut a = vld1q_f32(ap);
+                for j in 0..K {
+                    let t0 = vmulq_f32(iv[j], npiv[j]);
+                    iv[j] = vmulq_f32(iv[j], prv[j]);
+                    iv[j] = vfmaq_f32(iv[j], rv[j], piv[j]);
+                    nr[j] = vfmaq_f32(t0, rv[j], prv[j]);
+                    nr[j] = vfmaq_f32(nr[j], brv[j], x0);
+                    iv[j] = vfmaq_f32(iv[j], biv[j], x0);
+                    a = vaddq_f32(a, nr[j]);
+                }
+                vst1q_f32(ap, a);
+                rv = nr;
+            }
+            for j in 0..K {
+                let at = (start + j) * LANES + go;
+                vst1q_f32(srp.add(at), rv[j]);
+                vst1q_f32(sip.add(at), iv[j]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn driven_neon(
+    sr: &mut [Lane],
+    si: &mut [Lane],
+    pr: &[Lane],
+    pi: &[Lane],
+    br: &[Lane],
+    bi: &[Lane],
+    x: &[f32],
+    acc: &mut [Lane],
+) {
+    let n = sr.len().min(si.len()).min(pr.len()).min(pi.len()).min(br.len()).min(bi.len());
+    if n == 0 || acc.is_empty() || x.is_empty() {
+        return;
+    }
+    let mut c = 0;
+    while c + 3 <= n {
+        unsafe { driven_neon_batch::<3>(sr, si, pr, pi, br, bi, x, acc, c) };
+        c += 3;
+    }
+    match n - c {
+        2 => unsafe { driven_neon_batch::<2>(sr, si, pr, pi, br, bi, x, acc, c) },
+        1 => driven_body::<true, false>(&mut sr[c..n], &mut si[c..n], &pr[c..n], &pi[c..n], &br[c..n], &bi[c..n], x, acc),
+        _ => {}
+    }
+}
+
+/// Driven-with-ramp chunks, K at a time over one 4-lane slice of `acc`; the drive states
+/// `br`/`bi` advance in place, the real part ping-pongs as in `driven_neon_batch`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn driven_ramp_neon_batch<const K: usize>(
+    sr: &mut [Lane],
+    si: &mut [Lane],
+    pr: &[Lane],
+    pi: &[Lane],
+    br: &mut [Lane],
+    bi: &mut [Lane],
+    dbr: &[Lane],
+    dbi: &[Lane],
+    x: &[f32],
+    acc: &mut [Lane],
+    start: usize,
+) {
+    unsafe {
+        let acc_len = acc.len().min(x.len());
+        let srp = sr.as_mut_ptr() as *mut f32;
+        let sip = si.as_mut_ptr() as *mut f32;
+        let prp = pr.as_ptr() as *const f32;
+        let pip = pi.as_ptr() as *const f32;
+        let brp = br.as_mut_ptr() as *mut f32;
+        let bip = bi.as_mut_ptr() as *mut f32;
+        let dbrp = dbr.as_ptr() as *const f32;
+        let dbip = dbi.as_ptr() as *const f32;
+        let xp = x.as_ptr();
+        let accp = acc.as_mut_ptr() as *mut f32;
+        for g in 0..4 {
+            let go = 4 * g;
+            let mut rv = [vdupq_n_f32(0.0); K];
+            let mut iv = [vdupq_n_f32(0.0); K];
+            let mut prv = [vdupq_n_f32(0.0); K];
+            let mut piv = [vdupq_n_f32(0.0); K];
+            let mut npiv = [vdupq_n_f32(0.0); K];
+            let mut brv = [vdupq_n_f32(0.0); K];
+            let mut biv = [vdupq_n_f32(0.0); K];
+            let mut dbrv = [vdupq_n_f32(0.0); K];
+            let mut dbiv = [vdupq_n_f32(0.0); K];
+            for j in 0..K {
+                let at = (start + j) * LANES + go;
+                rv[j] = vld1q_f32(srp.add(at));
+                iv[j] = vld1q_f32(sip.add(at));
+                prv[j] = vld1q_f32(prp.add(at));
+                piv[j] = vld1q_f32(pip.add(at));
+                brv[j] = vld1q_f32(brp.add(at));
+                biv[j] = vld1q_f32(bip.add(at));
+                dbrv[j] = vld1q_f32(dbrp.add(at));
+                dbiv[j] = vld1q_f32(dbip.add(at));
+                npiv[j] = vnegq_f32(piv[j]);
+            }
+            let mut nr = [vdupq_n_f32(0.0); K];
+            let mut t = 0;
+            while t + 2 <= acc_len {
+                let x0 = vdupq_n_f32(*xp.add(t));
+                let ap0 = accp.add(t * LANES + go);
+                let mut a0 = vld1q_f32(ap0);
+                for j in 0..K {
+                    brv[j] = vaddq_f32(brv[j], dbrv[j]);
+                    biv[j] = vaddq_f32(biv[j], dbiv[j]);
+                    let t0 = vmulq_f32(iv[j], npiv[j]);
+                    iv[j] = vmulq_f32(iv[j], prv[j]);
+                    iv[j] = vfmaq_f32(iv[j], rv[j], piv[j]);
+                    nr[j] = vfmaq_f32(t0, rv[j], prv[j]);
+                    nr[j] = vfmaq_f32(nr[j], brv[j], x0);
+                    iv[j] = vfmaq_f32(iv[j], biv[j], x0);
+                    a0 = vaddq_f32(a0, nr[j]);
+                }
+                vst1q_f32(ap0, a0);
+                let x1 = vdupq_n_f32(*xp.add(t + 1));
+                let ap1 = accp.add((t + 1) * LANES + go);
+                let mut a1 = vld1q_f32(ap1);
+                for j in 0..K {
+                    brv[j] = vaddq_f32(brv[j], dbrv[j]);
+                    biv[j] = vaddq_f32(biv[j], dbiv[j]);
+                    let t0 = vmulq_f32(iv[j], npiv[j]);
+                    iv[j] = vmulq_f32(iv[j], prv[j]);
+                    iv[j] = vfmaq_f32(iv[j], nr[j], piv[j]);
+                    rv[j] = vfmaq_f32(t0, nr[j], prv[j]);
+                    rv[j] = vfmaq_f32(rv[j], brv[j], x1);
+                    iv[j] = vfmaq_f32(iv[j], biv[j], x1);
+                    a1 = vaddq_f32(a1, rv[j]);
+                }
+                vst1q_f32(ap1, a1);
+                t += 2;
+            }
+            if t < acc_len {
+                let x0 = vdupq_n_f32(*xp.add(t));
+                let ap = accp.add(t * LANES + go);
+                let mut a = vld1q_f32(ap);
+                for j in 0..K {
+                    brv[j] = vaddq_f32(brv[j], dbrv[j]);
+                    biv[j] = vaddq_f32(biv[j], dbiv[j]);
+                    let t0 = vmulq_f32(iv[j], npiv[j]);
+                    iv[j] = vmulq_f32(iv[j], prv[j]);
+                    iv[j] = vfmaq_f32(iv[j], rv[j], piv[j]);
+                    nr[j] = vfmaq_f32(t0, rv[j], prv[j]);
+                    nr[j] = vfmaq_f32(nr[j], brv[j], x0);
+                    iv[j] = vfmaq_f32(iv[j], biv[j], x0);
+                    a = vaddq_f32(a, nr[j]);
+                }
+                vst1q_f32(ap, a);
+                rv = nr;
+            }
+            for j in 0..K {
+                let at = (start + j) * LANES + go;
+                vst1q_f32(srp.add(at), rv[j]);
+                vst1q_f32(sip.add(at), iv[j]);
+                vst1q_f32(brp.add(at), brv[j]);
+                vst1q_f32(bip.add(at), biv[j]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn driven_ramp_neon(
+    sr: &mut [Lane],
+    si: &mut [Lane],
+    pr: &[Lane],
+    pi: &[Lane],
+    br: &mut [Lane],
+    bi: &mut [Lane],
+    dbr: &[Lane],
+    dbi: &[Lane],
+    x: &[f32],
+    acc: &mut [Lane],
+) {
+    let n = sr.len().min(si.len()).min(pr.len()).min(pi.len()).min(br.len()).min(bi.len()).min(dbr.len()).min(dbi.len());
+    if n == 0 || acc.is_empty() || x.is_empty() {
+        return;
+    }
+    let mut c = 0;
+    while c + 2 <= n {
+        unsafe { driven_ramp_neon_batch::<2>(sr, si, pr, pi, br, bi, dbr, dbi, x, acc, c) };
+        c += 2;
+    }
+    if c < n {
+        driven_ramp_body::<true>(&mut sr[c..n], &mut si[c..n], &pr[c..n], &pi[c..n], &mut br[c..n], &mut bi[c..n], &dbr[c..n], &dbi[c..n], x, acc);
+    }
+}
+
 /// Portable fallback pairs chunks (AVX2 has enough registers for two whole chunks); aarch64
-/// uses `decay_neon` above, grouping up to four chunks per lane slice instead.
-const PORTABLE_PAIR: bool = !cfg!(target_arch = "aarch64");
+/// uses the grouped NEON kernels above instead.
+#[cfg(not(target_arch = "aarch64"))]
+const PORTABLE_PAIR: bool = true;
 
 pub fn decay(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], acc: &mut [Lane]) {
     #[cfg(target_arch = "aarch64")]
@@ -460,12 +736,20 @@ pub fn decay(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], acc: &m
 
 #[allow(clippy::too_many_arguments)]
 pub fn driven(sr: &mut [Lane], si: &mut [Lane], pr: &[Lane], pi: &[Lane], br: &[Lane], bi: &[Lane], x: &[f32], acc: &mut [Lane]) {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2() {
-        // SAFETY: the CPU supports AVX2 and FMA (checked above)
-        return unsafe { driven_avx2(sr, si, pr, pi, br, bi, x, acc) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON/FMA are mandatory on aarch64.
+        return unsafe { driven_neon(sr, si, pr, pi, br, bi, x, acc) };
     }
-    driven_body::<PORTABLE_FMA, PORTABLE_PAIR>(sr, si, pr, pi, br, bi, x, acc)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            // SAFETY: the CPU supports AVX2 and FMA (checked above)
+            return unsafe { driven_avx2(sr, si, pr, pi, br, bi, x, acc) };
+        }
+        driven_body::<PORTABLE_FMA, PORTABLE_PAIR>(sr, si, pr, pi, br, bi, x, acc)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -481,12 +765,20 @@ pub fn driven_ramp(
     x: &[f32],
     acc: &mut [Lane],
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if has_avx2() {
-        // SAFETY: the CPU supports AVX2 and FMA (checked above)
-        return unsafe { driven_ramp_avx2(sr, si, pr, pi, br, bi, dbr, dbi, x, acc) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON/FMA are mandatory on aarch64.
+        return unsafe { driven_ramp_neon(sr, si, pr, pi, br, bi, dbr, dbi, x, acc) };
     }
-    driven_ramp_body::<PORTABLE_FMA>(sr, si, pr, pi, br, bi, dbr, dbi, x, acc)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            // SAFETY: the CPU supports AVX2 and FMA (checked above)
+            return unsafe { driven_ramp_avx2(sr, si, pr, pi, br, bi, dbr, dbi, x, acc) };
+        }
+        driven_ramp_body::<PORTABLE_FMA>(sr, si, pr, pi, br, bi, dbr, dbi, x, acc)
+    }
 }
 
 /// Sum of the lanes of each sample (in double precision, as a pairwise tree: it vectorizes, where a
@@ -652,6 +944,41 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_driven_matches_portable_bits() {
+        let mut s = 0x2345_6789_abcd_ef01u64;
+        let mut next = || {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            ((s >> 40) as f32 / 16_777_216.0 - 0.5) * 2.0
+        };
+        for &chunks in &[1usize, 2, 3, 4, 5, 6, 7, 8, 9, 12] {
+            for &samples in &[1usize, 2, 3, 7, 16, 63, 64, 65] {
+                let pr: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 0.99)).collect();
+                let pi: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 0.09)).collect();
+                let br: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 0.1)).collect();
+                let bi: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 0.1)).collect();
+                let sr: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next())).collect();
+                let si: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next())).collect();
+                let x: Vec<f32> = (0..samples).map(|_| next()).collect();
+                let acc: Vec<Lane> = (0..samples).map(|_| std::array::from_fn(|_| next())).collect();
+                let (mut r0, mut i0, mut a0) = (sr.clone(), si.clone(), acc.clone());
+                let (mut r1, mut i1, mut a1) = (sr, si, acc);
+                unsafe { driven_neon(&mut r0, &mut i0, &pr, &pi, &br, &bi, &x, &mut a0) };
+                driven_body::<true, false>(&mut r1, &mut i1, &pr, &pi, &br, &bi, &x, &mut a1);
+                assert!(r0 == r1 && i0 == i1 && a0 == a1, "driven chunks={chunks} samples={samples}");
+                let dbr: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 0.01)).collect();
+                let dbi: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 0.01)).collect();
+                let (mut b0r, mut b0i, mut b1r, mut b1i) = (br.clone(), bi.clone(), br, bi);
+                let (mut r0, mut i0, mut a0) = (r1.clone(), i1.clone(), a1.clone());
+                let (mut r1, mut i1, mut a1) = (r1, i1, a1);
+                unsafe { driven_ramp_neon(&mut r0, &mut i0, &pr, &pi, &mut b0r, &mut b0i, &dbr, &dbi, &x, &mut a0) };
+                driven_ramp_body::<true>(&mut r1, &mut i1, &pr, &pi, &mut b1r, &mut b1i, &dbr, &dbi, &x, &mut a1);
+                assert!(r0 == r1 && i0 == i1 && a0 == a1 && b0r == b1r && b0i == b1i, "ramp chunks={chunks} samples={samples}");
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn decay_bench() {
@@ -687,6 +1014,66 @@ mod tests {
             let ps = call_ns / (chunks * samples) as f64 * 1000.0;
             let h = sr[0][0].to_bits() ^ si[0][0].to_bits() ^ acc[0][0].to_bits();
             println!("chunks={chunks} samples={samples} iters={iters} ns_call={call_ns:.1} ps_chunk_sample={ps:.1} hash={h:08x}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn driven_bench() {
+        use std::time::Instant;
+        let samples: usize = std::env::var("DRIVEN_SAMPLES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        let min_chunks: usize = std::env::var("DRIVEN_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let max_chunks: usize = std::env::var("DRIVEN_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let iters: usize = std::env::var("DRIVEN_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+        let mode = std::env::var("DRIVEN_RAMP").unwrap_or_else(|_| "both".into());
+        let ramps: &[bool] = match mode.as_str() { "0" => &[false], "1" => &[true], _ => &[false, true] };
+        for &ramp in ramps {
+            for chunks in min_chunks..=max_chunks {
+                let mut x = 0x1234_5678_9abc_def0u64;
+                let mut next = || {
+                    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                    ((x >> 40) as f32 / 16_777_216.0 - 0.5) * 2.0
+                };
+                let pr: Vec<Lane> = (0..chunks).map(|c| std::array::from_fn(|l| {
+                    let th = 0.02 + 0.015 * ((c * 16 + l) % 97) as f32;
+                    th.cos()
+                })).collect();
+                let pi: Vec<Lane> = (0..chunks).map(|c| std::array::from_fn(|l| {
+                    let th = 0.02 + 0.015 * ((c * 16 + l) % 97) as f32;
+                    th.sin()
+                })).collect();
+                let mut sr: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 1e-3)).collect();
+                let mut si: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 1e-3)).collect();
+                let mut br: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 1e-3)).collect();
+                let mut bi: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 1e-3)).collect();
+                let dbr: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 1e-8)).collect();
+                let dbi: Vec<Lane> = (0..chunks).map(|_| std::array::from_fn(|_| next() * 1e-8)).collect();
+                let xs: Vec<f32> = (0..samples).map(|_| next() * 1e-2).collect();
+                let mut acc = vec![[0.0f32; LANES]; samples];
+                let call = |sr: &mut [Lane], si: &mut [Lane], br: &mut [Lane], bi: &mut [Lane], acc: &mut [Lane]| {
+                    if ramp {
+                        driven_ramp(sr, si, &pr, &pi, br, bi, &dbr, &dbi, &xs, acc);
+                    } else {
+                        driven(sr, si, &pr, &pi, br, bi, &xs, acc);
+                    }
+                };
+                for _ in 0..16 { call(&mut sr, &mut si, &mut br, &mut bi, &mut acc); }
+                for a in &mut acc { a.fill(0.0); }
+                let t0 = Instant::now();
+                for _ in 0..iters { call(&mut sr, &mut si, &mut br, &mut bi, &mut acc); }
+                let dt = t0.elapsed().as_secs_f64();
+                let call_ns = dt * 1e9 / iters as f64;
+                let ps = call_ns / (chunks * samples) as f64 * 1000.0;
+                let mut h = 0xcbf29ce484222325u64;
+                for l in sr.iter().chain(si.iter()).chain(br.iter()).chain(bi.iter()).chain(acc.iter()) {
+                    for &v in l {
+                        h ^= v.to_bits() as u64;
+                        h = h.wrapping_mul(0x100_0000_01b3);
+                    }
+                }
+                let name = if ramp { "ramp" } else { "driven" };
+                println!("kernel={name} chunks={chunks} samples={samples} iters={iters} ns_call={call_ns:.1} ps_chunk_sample={ps:.1} hash={h:016x}");
+            }
         }
     }
 }
