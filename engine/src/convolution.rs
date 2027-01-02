@@ -9,15 +9,27 @@
 //! are computed ahead, spread over the base blocks of the preceding period, so the work
 //! per base block stays even.
 
-use std::sync::Arc;
-
 use realfft::num_complex::Complex32;
+#[cfg(target_arch = "aarch64")]
+use stockham::{ComplexToReal, RealFftPlanner, RealToComplex};
+#[cfg(not(target_arch = "aarch64"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "aarch64"))]
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+
+#[cfg(target_arch = "aarch64")]
+type FwdFft = RealToComplex;
+#[cfg(target_arch = "aarch64")]
+type InvFft = ComplexToReal;
+#[cfg(not(target_arch = "aarch64"))]
+type FwdFft = Arc<dyn RealToComplex<f32>>;
+#[cfg(not(target_arch = "aarch64"))]
+type InvFft = Arc<dyn ComplexToReal<f32>>;
 
 struct Stage {
     block: usize,
-    fwd: Arc<dyn RealToComplex<f32>>,
-    inv: Arc<dyn ComplexToReal<f32>>,
+    fwd: FwdFft,
+    inv: InvFft,
     /// IR partitions per channel: [channel][partition][bin], scaled by 1/fft size
     parts: Vec<Vec<Vec<Complex32>>>,
     /// spectra of past input blocks (frequency-domain delay line); `fdl[head]` newest

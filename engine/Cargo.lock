@@ -228,6 +228,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stockham",
  "thread-priority",
  "tiny-skia",
  "toml_edit",
@@ -543,6 +544,13 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "stockham"
+version = "0.1.0"
+dependencies = [
+ "num-complex",
 ]
 
 [[package]]
